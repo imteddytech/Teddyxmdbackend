@@ -62,6 +62,15 @@ function unwrapViewOnce(content) {
 }
 
 async function downloadToBuffer(media, downloadType) {
+    // Baileys needs the original mediaKey to derive the decryption key.
+    // Detect incomplete quoted-message payloads before calling the decryptor.
+    const mediaKey = media?.mediaKey;
+    const hasMediaKey = (Buffer.isBuffer(mediaKey) || mediaKey instanceof Uint8Array)
+        ? mediaKey.byteLength > 0
+        : typeof mediaKey === 'string' && mediaKey.length > 0;
+    if (!hasMediaKey) {
+        throw new Error('The saved View Once message has an empty media key. Reply to the original View Once message again (not a forwarded/quoted copy), then run the command.');
+    }
     const stream = await downloadContentFromMessage(media, downloadType);
     const chunks = [];
     if (stream && typeof stream[Symbol.asyncIterator] === 'function') {
@@ -139,6 +148,8 @@ module.exports = {
                 }
             }
 
+            // Prefer the immutable full message captured at messages.upsert. The
+            // contextInfo.quotedMessage can be a reduced preview without mediaKey.
             const source = original?.message || ctx.quotedMessage;
             const extracted = unwrapViewOnce(source);
             if (!extracted) {

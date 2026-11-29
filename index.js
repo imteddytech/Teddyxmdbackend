@@ -1840,7 +1840,12 @@ if (groupInvites.length > 0) {
             for (const original of messages || []) {
                 const originalId = original?.key?.id
                 if (!originalId || !original?.message) continue
-                voCache.set(String(originalId), original)
+                // Preserve a detached snapshot: later message-normalization hooks may mutate
+                // the protobuf object and clear/replace mediaKey before .vv runs.
+                const snapshot = typeof structuredClone === 'function'
+                    ? structuredClone(original)
+                    : JSON.parse(JSON.stringify(original))
+                voCache.set(String(originalId), snapshot)
             }
             while (voCache.size > 500) {
                 voCache.delete(voCache.keys().next().value)

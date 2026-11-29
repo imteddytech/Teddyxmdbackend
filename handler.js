@@ -72,7 +72,12 @@ function cacheViewOnceMsg(msg) {
     // or wrap the payload differently before command processing; filtering
     // here can cause a false cache miss when .vv2 is used later.
     // Keep the original object/key intact for downloadMediaMessage().
-    voCache.set(String(id), msg);
+    // Cache a detached copy so downstream handlers cannot mutate encrypted media
+    // metadata (especially mediaKey) before .vv/.vv2 downloads it.
+    const snapshot = typeof structuredClone === 'function'
+      ? structuredClone(msg)
+      : JSON.parse(JSON.stringify(msg));
+    voCache.set(String(id), snapshot);
 
     // Keep the cache bounded; remove oldest entries first.
     while (voCache.size > 500) {
