@@ -15,3 +15,9 @@ Use Node.js 20 and npm 10 as required by this project. Install dependencies from
 ## Verification
 
 The source migration was checked for JavaScript syntax, unresolved old package imports, dependency declaration consistency, and ZIP integrity. A live WhatsApp connection, authentication handshake, message send/receive, media download/upload, group operations, and all command flows cannot be verified without installing the private Git dependency and pairing a real WhatsApp session.
+
+## View Once command correction
+
+The `.vv` and `.vv2` handlers now download the quoted View Once media and upload it as a normal image, video, or audio message. They no longer treat a resolved `relayMessage()` call as proof of delivery. `.vv2` preserves the bot's actual JID server (`@s.whatsapp.net` or `@lid`) and removes only a device suffix, instead of forcibly converting every identity to a phone-number JID. The success reaction/message is sent only after `sendMessage()` returns an outgoing message key.
+
+This has been syntax-checked and exercised with a mocked media downloader/send socket. Live WhatsApp delivery still needs to be verified on the deployment because the fork could not be installed/reached from this environment.
