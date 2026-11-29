@@ -4,7 +4,7 @@
  */
 
 const axios = require('axios');
-const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+const { downloadContentFromMessage } = require('../../utils/baileys-bridge.js');
 
 module.exports = {
     name: 'ocr',

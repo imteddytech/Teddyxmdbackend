@@ -4,7 +4,7 @@
  * Supports text, images, videos, and stickers
  */
 
-const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+const { downloadMediaMessage } = require('../../utils/baileys-bridge.js');
 
 module.exports = {
   name: 'hidetag',

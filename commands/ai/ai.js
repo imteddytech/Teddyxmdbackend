@@ -5,7 +5,7 @@
 
 const axios = require('axios');
 const FormData = require('form-data');
-const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+const { downloadMediaMessage } = require('../../utils/baileys-bridge.js');
 
 const BASE = 'https://apiskeith2-production-3679.up.railway.app';
 

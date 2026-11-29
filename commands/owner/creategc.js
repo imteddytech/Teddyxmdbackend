@@ -4,7 +4,7 @@
  * interactively asks the user only when local/ambiguous numbers are found.
  */
 
-const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+const { downloadContentFromMessage } = require('../../utils/baileys-bridge.js');
 
 // ─── Country code table ───────────────────────────────────────────────────────
 // Format: 'countryCode': [minSubscriberDigits, maxSubscriberDigits]

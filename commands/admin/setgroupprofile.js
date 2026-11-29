@@ -2,7 +2,7 @@
  * Set Group Profile - Update the group's profile picture
  */
 
-const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+const { downloadMediaMessage } = require('../../utils/baileys-bridge.js');
 
 module.exports = {
     name: 'setgroupprofile',

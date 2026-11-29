@@ -1,3 +1,4 @@
+(async () => {
 /**
  * A WhatsApp Bot
  * Built on Baileys | Inspired by TEDDY-XMD-ULTRA structure
@@ -8,6 +9,9 @@
 // Synchronous, fail-open, zero heavy deps — no other line of index.js runs
 // during an active chain.
 require('./utils/shutdown').enforceShutdownChain();
+
+// Levanter's Baileys fork is ESM; load it before requiring modules that use it.
+global.__TEDDY_BAILEYS__ = await import('baileys');
 
 // ─── Suppress pg SSL compatibility warning ──────────────────────────
 process.on('warning', (warning) => {
@@ -198,7 +202,7 @@ const {
     jidNormalizedUser,
     makeCacheableSignalKeyStore,
     delay
-} = require('@whiskeysockets/baileys')
+} = require('./utils/baileys-bridge.js')
 
 const NodeCache = require('node-cache')
 const pino = require('pino')
@@ -2903,3 +2907,8 @@ process.on('unhandledRejection', (err) => {
 })
 
 module.exports = { store }
+
+})().catch((error) => {
+  console.error('[FATAL BOOT] Baileys initialization failed:', error?.stack || error);
+  process.exitCode = 1;
+});
