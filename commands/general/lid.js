@@ -8,7 +8,7 @@
  * reply + .lid
  */
 
-const { jidDecode } = require('../../utils/baileys-bridge.js');
+const { jidDecode } = require('@whiskeysockets/baileys');
 const {
     jidUser,
     getLidMappingValue,

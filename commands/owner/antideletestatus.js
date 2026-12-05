@@ -7,7 +7,7 @@
  */
 
 const database = require('../../database');
-const { downloadContentFromMessage } = require('../../utils/baileys-bridge.js');
+const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
 
 // ── SQLite configuration ─────────────────────────────────────────────────────
 

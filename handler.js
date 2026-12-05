@@ -6,7 +6,7 @@ const database = require('./database');
 const { loadCommands, watchCommands } = require('./utils/commandLoader');
 const commandToggle = require('./utils/commandToggle');
 const { addMessage, getActiveUsers, getInactiveUsers } = require('./utils/groupstats');
-const { jidDecode, jidEncode } = require('./utils/baileys-bridge.js');
+const { jidDecode, jidEncode } = require('@whiskeysockets/baileys');
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
@@ -72,12 +72,7 @@ function cacheViewOnceMsg(msg) {
     // or wrap the payload differently before command processing; filtering
     // here can cause a false cache miss when .vv2 is used later.
     // Keep the original object/key intact for downloadMediaMessage().
-    // Cache a detached copy so downstream handlers cannot mutate encrypted media
-    // metadata (especially mediaKey) before .vv/.vv2 downloads it.
-    const snapshot = typeof structuredClone === 'function'
-      ? structuredClone(msg)
-      : JSON.parse(JSON.stringify(msg));
-    voCache.set(String(id), snapshot);
+    voCache.set(String(id), msg);
 
     // Keep the cache bounded; remove oldest entries first.
     while (voCache.size > 500) {
@@ -92,7 +87,7 @@ function cacheViewOnceMsg(msg) {
 
 /** Reveal a cached view-once message and DM the media to targetJid. */
 async function revealVoToDM(sock, originalMsg, targetJid) {
-  const { downloadContentFromMessage } = require('./utils/baileys-bridge.js');
+  const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
   const { createTempFilePath, deleteTempFile } = require('./utils/tempManager');
 
   const VO_WRAPPERS = ['viewOnceMessageV2Extension', 'viewOnceMessageV2', 'viewOnceMessage'];
@@ -1291,7 +1286,7 @@ const handleMessage = async (sock, msg) => {
     
        let resolvedSender = sender;
     try {
-      const { jidDecode: _jidDec } = require('./utils/baileys-bridge.js');
+      const { jidDecode: _jidDec } = require('@whiskeysockets/baileys');
       const { getLidMappingValue } = require('./utils/jidHelper');
       const decoded = sender ? _jidDec(sender) : null;
       const server  = decoded?.server;
@@ -2302,7 +2297,7 @@ const handleAntigroupstatus = async (sock, msg, groupMetadata) => {
 const initializeAntiCall = (sock) => {
   sock.ev.on('messages.update', async (updates) => {
     try {
-      const { WAMessageStubType } = require('./utils/baileys-bridge.js');
+      const { WAMessageStubType } = require('@whiskeysockets/baileys');
 
       // Handle deletions
       const revokeUpdates = updates.filter(

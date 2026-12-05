@@ -12,7 +12,7 @@ const {
   downloadMediaMessage,
   normalizeMessageContent,
   jidNormalizedUser,
-} = require('../../utils/baileys-bridge.js');
+} = require('@whiskeysockets/baileys');
 const database = require('../../database');
 
 const FOOTER = '⚡ *Engineered by Teddy_Ultra*';

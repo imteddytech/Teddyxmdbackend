@@ -7,7 +7,7 @@
  * Bundled images remain application defaults and are never overwritten.
  */
 
-const { downloadMediaMessage } = require('../../utils/baileys-bridge.js');
+const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const https = require('https');
 const http = require('http');
 const db = require('../../database');

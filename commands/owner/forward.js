@@ -1,4 +1,4 @@
-const { downloadMediaMessage } = require('../../utils/baileys-bridge.js');
+const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 
 // ─── resolve quoted message ───────────────────────────────────────────────
 function resolveQuotedMsg(msg) {

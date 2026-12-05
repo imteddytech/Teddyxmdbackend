@@ -1,4 +1,3 @@
-(async () => {
 /**
  * A WhatsApp Bot
  * Built on Baileys | Inspired by TEDDY-XMD-ULTRA structure
@@ -9,9 +8,6 @@
 // Synchronous, fail-open, zero heavy deps — no other line of index.js runs
 // during an active chain.
 require('./utils/shutdown').enforceShutdownChain();
-
-// Levanter's Baileys fork is ESM; load it before requiring modules that use it.
-global.__TEDDY_BAILEYS__ = await import('baileys');
 
 // ─── Suppress pg SSL compatibility warning ──────────────────────────
 process.on('warning', (warning) => {
@@ -202,7 +198,7 @@ const {
     jidNormalizedUser,
     makeCacheableSignalKeyStore,
     delay
-} = require('./utils/baileys-bridge.js')
+} = require('@whiskeysockets/baileys')
 
 const NodeCache = require('node-cache')
 const pino = require('pino')
@@ -1840,12 +1836,7 @@ if (groupInvites.length > 0) {
             for (const original of messages || []) {
                 const originalId = original?.key?.id
                 if (!originalId || !original?.message) continue
-                // Preserve a detached snapshot: later message-normalization hooks may mutate
-                // the protobuf object and clear/replace mediaKey before .vv runs.
-                const snapshot = typeof structuredClone === 'function'
-                    ? structuredClone(original)
-                    : JSON.parse(JSON.stringify(original))
-                voCache.set(String(originalId), snapshot)
+                voCache.set(String(originalId), original)
             }
             while (voCache.size > 500) {
                 voCache.delete(voCache.keys().next().value)
@@ -2912,8 +2903,3 @@ process.on('unhandledRejection', (err) => {
 })
 
 module.exports = { store }
-
-})().catch((error) => {
-  console.error('[FATAL BOOT] Baileys initialization failed:', error?.stack || error);
-  process.exitCode = 1;
-});

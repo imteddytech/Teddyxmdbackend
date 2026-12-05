@@ -1,184 +1,191 @@
-/**
- * View Once reveal commands.
- * .vv  downloads the replied-to View Once media and re-uploads it in this chat.
- * .vv2 downloads the media and re-uploads it to the bot's own WhatsApp chat.
- *
- * We deliberately do not relay the original encrypted message payload: a
- * successful relayMessage() only means the local socket accepted the request,
- * and does not prove that the media was re-uploaded/delivered as ordinary media.
- */
 'use strict';
+const { downloadMediaMessage, downloadContentFromMessage } = require('@whiskeysockets/baileys');
 
-const baileys = require('../../utils/baileys-bridge.js');
-const { downloadMediaMessage } = baileys;
+const MAX_BYTES = 64 * 1024 * 1024;
 
-const VIEW_ONCE_WRAPPERS = [
-    'viewOnceMessageV2Extension',
-    'viewOnceMessageV2',
-    'viewOnceMessage',
-];
-const MEDIA_TYPES = {
-    imageMessage: 'image',
-    videoMessage: 'video',
-    audioMessage: 'audio',
-};
+function unwrap(msg) {
+  let cur = msg;
+  for (let i = 0; i < 8 && cur; i++) {
+    const inner = cur.viewOnceMessageV2?.message
+      || cur.viewOnceMessageV2Extension?.message
+      || cur.viewOnceMessage?.message
+      || cur.ephemeralMessage?.message
+      || cur.documentWithCaptionMessage?.message
+      || cur.editedMessage?.message;
+    if (!inner) break;
+    cur = inner;
+  }
+  return cur || null;
+}
+
+function findMedia(content) {
+  if (!content) return null;
+  if (content.imageMessage) return { kind: 'image', node: content.imageMessage };
+  if (content.videoMessage) return { kind: 'video', node: content.videoMessage };
+  if (content.audioMessage) return { kind: 'audio', node: content.audioMessage };
+  if (content.stickerMessage) return { kind: 'sticker', node: content.stickerMessage };
+  if (content.documentMessage) return { kind: 'document', node: content.documentMessage };
+  if (content.contactMessage) return { kind: 'contact', node: content.contactMessage };
+  if (content.locationMessage) return { kind: 'location', node: content.locationMessage };
+  if (content.liveLocationMessage) return { kind: 'livelocation', node: content.liveLocationMessage };
+  if (content.pollCreationMessage) return { kind: 'poll', node: content.pollCreationMessage };
+  if (content.pollCreationMessageV2) return { kind: 'poll', node: content.pollCreationMessageV2 };
+  if (content.pollCreationMessageV3) return { kind: 'poll', node: content.pollCreationMessageV3 };
+  if (content.reactionMessage) return { kind: 'text', node: { text: content.reactionMessage.text || '' } };
+  if (typeof content.conversation === 'string' && content.conversation.length) {
+    return { kind: 'text', node: { text: content.conversation } };
+  }
+  if (content.extendedTextMessage?.text) {
+    return { kind: 'text', node: { text: content.extendedTextMessage.text } };
+  }
+  // GIF / video with gifPlayback is still videoMessage, handled above
+  return null;
+}
+
+const num = (v) => (v && typeof v === 'object' && typeof v.toNumber === 'function' ? v.toNumber() : Number(v) || 0);
+
+// Maps our kind -> Baileys downloadContentFromMessage type
+function downloadTypeFor(kind) {
+  if (kind === 'sticker') return 'sticker';
+  if (kind === 'document') return 'document';
+  return kind; // image, video, audio
+}
+
+function buildPayload(kind, buffer, node = {}) {
+  const caption = '👁️ *Recovered* ✅';
+  if (kind === 'text') return { text: `👁️ *Recovered* ✅\n\n${node.text || buffer?.toString() || ''}` };
+  if (kind === 'image') return { image: buffer, caption, mimetype: node.mimetype || 'image/jpeg' };
+  if (kind === 'video') return { video: buffer, caption, mimetype: node.mimetype || 'video/mp4', gifPlayback: Boolean(node.gifPlayback) };
+  if (kind === 'audio') return { audio: buffer, mimetype: node.mimetype || 'audio/mpeg', ptt: Boolean(node.ptt) };
+  if (kind === 'sticker') return { sticker: buffer, mimetype: node.mimetype || 'image/webp' };
+  if (kind === 'document') return { document: buffer, mimetype: node.mimetype || 'application/octet-stream', fileName: node.fileName || node.title || 'document' };
+  if (kind === 'contact') {
+    // Contact has no media to download, vcard is in node itself
+    const vcard = node.vcard || '';
+    const displayName = node.displayName || node.vcard?.match(/FN:(.*)/)?.[1]?.trim() || 'Contact';
+    return { contacts: { displayName, contacts: [{ vcard }] } };
+  }
+  if (kind === 'location') {
+    return { location: { degreesLatitude: node.degreesLatitude, degreesLongitude: node.degreesLongitude, comment: node.comment ? `👁️ *Recovered* ✅\n\n${node.comment}` : '👁️ *Recovered* ✅' } };
+  }
+  if (kind === 'livelocation') {
+    return { location: { degreesLatitude: node.degreesLatitude, degreesLongitude: node.degreesLongitude, comment: '👁️ *Recovered* ✅ (Live Location)' } };
+  }
+  if (kind === 'poll') {
+    const q = node.name || node.question || 'Poll';
+    const options = (node.options || []).map((o) => `- ${o.optionName || o.name || o}`).join('\n');
+    return { text: `👁️ *Recovered* ✅\n\n📊 *${q}*\n${options}` };
+  }
+  return { text: `👁️ *Recovered* ✅\n\n${node.text || ''}` };
+}
+
+// Types that need NO download - data is already in the node
+function isNoDownload(kind) {
+  return ['text', 'contact', 'location', 'livelocation', 'poll'].includes(kind);
+}
 
 function getSelfJid(sock) {
-    // Keep the server (@s.whatsapp.net or @lid) intact. Only remove a device
-    // suffix; converting an LID into a phone-number JID creates a wrong target.
-    const candidates = [sock?.user?.id, sock?.user?.lid, sock?.user?.jid].filter(Boolean);
-    for (const candidate of candidates) {
-        const jid = String(candidate).trim();
-        if (jid.includes('@')) return jid.replace(/:\d+(?=@)/, '');
-    }
-    throw new Error('Could not determine the bot WhatsApp JID for .vv2');
+  const candidates = [sock?.user?.id, sock?.user?.lid, sock?.user?.jid].filter(Boolean);
+  for (const candidate of candidates) {
+    const jid = String(candidate).trim();
+    if (jid.includes('@')) return jid.replace(/:\d+(?=@)/, '');
+  }
+  throw new Error('Could not determine the bot WhatsApp JID for .vv2');
 }
 
-function unwrapViewOnce(content) {
-    let current = content;
-    let foundViewOnce = false;
+async function handler(sock, message, args, context = {}) {
+  const chatId = context.chatId || message.key.remoteJid;
+  const targetJid = context.targetJid || chatId;
+  const q = { quoted: message };
+  const say = (text) => sock.sendMessage(chatId, { text }, q);
+  const react = (e) => sock.sendMessage(chatId, { react: { text: e, key: message.key } }).catch(() => {});
 
-    for (let depth = 0; depth < 15 && current && typeof current === 'object'; depth++) {
-        let next = null;
-        for (const wrapper of VIEW_ONCE_WRAPPERS) {
-            if (current[wrapper]?.message) {
-                foundViewOnce = true;
-                next = current[wrapper].message;
-                break;
-            }
-        }
-        if (!next && current.ephemeralMessage?.message) next = current.ephemeralMessage.message;
-        if (!next && current.documentWithCaptionMessage?.message) next = current.documentWithCaptionMessage.message;
-        if (!next) break;
-        current = next;
-    }
+  const root = unwrap(message.message);
+  const ci = root?.extendedTextMessage?.contextInfo || root?.imageMessage?.contextInfo || root?.videoMessage?.contextInfo || root?.documentMessage?.contextInfo || root?.stickerMessage?.contextInfo;
+  if (!ci?.quotedMessage) return say('📌 *Usage:* reply to a view-once photo, video, voice note, text, sticker, document, contact, location or poll with .vv');
 
-    if (!current || typeof current !== 'object') return null;
-    const type = Object.keys(MEDIA_TYPES).find((key) => current[key]);
-    if (!type) return null;
-    const media = current[type];
-    if (media?.viewOnce) foundViewOnce = true;
-    if (!foundViewOnce) return null;
-    return { type, media };
-}
-
-async function downloadToBuffer(originalMessage, media, downloadType, sock) {
-    // Download from the complete WebMessageInfo captured at messages.upsert.
-    // A quotedMessage/contextInfo preview can omit mediaKey and other fields
-    // required by Baileys to derive the media decryption key.
-    if (!originalMessage || !originalMessage.key || !originalMessage.message) {
-        throw new Error('The original WhatsApp message is not available in the View Once cache. Reply directly to the original message and try again.');
-    }
-    if (typeof downloadMediaMessage !== 'function') {
-        throw new Error('This Levanter Baileys build does not expose downloadMediaMessage; cannot decrypt the original View Once message.');
-    }
-
-    const context = {
-        logger: sock?.logger,
-        reuploadRequest: typeof sock?.updateMediaMessage === 'function'
-            ? (message) => sock.updateMediaMessage(message)
-            : undefined,
-    };
-    const result = await downloadMediaMessage(originalMessage, 'buffer', {}, context);
-    const buffer = Buffer.isBuffer(result)
-        ? result
-        : result instanceof Uint8Array
-            ? Buffer.from(result)
-            : result?.buffer instanceof Uint8Array
-                ? Buffer.from(result.buffer)
-                : null;
-    if (!buffer || !buffer.length) {
-        throw new Error('Baileys returned an empty View Once media buffer. The cached original message may be incomplete.');
-    }
-    return buffer;
-}
-
-async function uploadAsNormalMedia(sock, targetJid, originalMessage, extracted) {
-    const { type, media } = extracted;
-    const buffer = await downloadToBuffer(originalMessage, media, MEDIA_TYPES[type], sock);
-    let payload;
-    if (type === 'imageMessage') {
-        payload = { image: buffer, ...(media.caption ? { caption: media.caption } : {}), ...(media.mimetype ? { mimetype: media.mimetype } : {}) };
-    } else if (type === 'videoMessage') {
-        payload = { video: buffer, ...(media.caption ? { caption: media.caption } : {}), mimetype: media.mimetype || 'video/mp4' };
+  let cached = null;
+  try { cached = require('../lib/vvCache').get(ci.stanzaId); } catch (_) {}
+  if (cached) {
+    await react('⏳');
+    if (isNoDownload(cached.kind)) {
+      await sock.sendMessage(targetJid, buildPayload(cached.kind, null, { ...cached, text: cached.text || cached.buffer?.toString() }), q);
     } else {
-        payload = { audio: buffer, mimetype: media.mimetype || 'audio/ogg; codecs=opus', ptt: Boolean(media.ptt) };
+      await sock.sendMessage(targetJid, buildPayload(cached.kind, cached.buffer, cached), q);
     }
-    const sent = await sock.sendMessage(targetJid, payload);
-    if (!sent?.key?.id) throw new Error('WhatsApp did not return a message ID after uploading the media');
-    return sent;
+    return react('✅');
+  }
+
+  const sources = [];
+  try {
+    const store = require('../lib/lightweight_store');
+    const orig = await store.loadMessage(chatId, ci.stanzaId);
+    if (orig && orig.message) sources.push({ key: orig.key, content: unwrap(orig.message) });
+  } catch (_) {}
+  sources.push({ key: { remoteJid: chatId, id: ci.stanzaId, participant: ci.participant, fromMe: false }, content: unwrap(ci.quotedMessage) });
+
+  const usable = sources.map((x) => ({ ...x, media: findMedia(x.content) })).filter((x) => x.media);
+  if (!usable.length) return say('❌ *No photo, video, audio, text, sticker, document, contact, location or poll found in that message.*');
+  const media = usable[0].media;
+
+  // No-download types: text, contact, location, poll
+  if (isNoDownload(media.kind)) {
+    await react('⏳');
+    await sock.sendMessage(targetJid, buildPayload(media.kind, null, media.node), q);
+    return react('✅');
+  }
+
+  if (num(media.node.fileLength) > MAX_BYTES) return say('❌ *Media too big (max 64 MB).*');
+
+  await react('⏳');
+  let buffer = null;
+  for (const src of usable) {
+    if (isNoDownload(src.media.kind)) continue;
+    const msg = { key: src.key, message: src.content };
+    try {
+      buffer = await downloadMediaMessage(msg, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
+    } catch (_) {
+      try { buffer = await downloadMediaMessage(msg, 'buffer', {}); } catch (_) {}
+      if ((!buffer || !buffer.length) && typeof downloadContentFromMessage === 'function') {
+        try {
+          const chunks = [];
+          for await (const c of await downloadContentFromMessage(src.media.node, downloadTypeFor(src.media.kind))) chunks.push(c);
+          buffer = Buffer.concat(chunks);
+        } catch (_) {}
+      }
+    }
+    if (buffer && buffer.length) break;
+  }
+
+  if (!buffer || !buffer.length) {
+    await react('❌');
+    return say('❌ *Could not download this media (expired or already opened).*');
+  }
+
+  await sock.sendMessage(targetJid, buildPayload(media.kind, buffer, media.node), q);
+  await react('✅');
 }
 
 module.exports = {
-    name: 'viewonce',
-    aliases: ['vv', 'vv2', 'rvo', 'readvo', 'readviewonce'],
-    category: 'owner',
-    ownerOnly: true,
-    description: 'Reveal View Once media — .vv sends in this chat; .vv2 sends to the bot DM',
-    usage: '.vv (reply to View Once) or .vv2 (reply to View Once)',
+  name: 'viewonce',
+  aliases: ['vv', 'vv2', 'rvo', 'readvo', 'readviewonce'],
+  category: 'owner',
+  ownerOnly: true,
+  description: 'Recover a view-once photo, video, voice note, text, sticker, document, contact, location or poll',
+  usage: '.vv (reply to a view-once)',
 
-    async execute(sock, msg, args, extra) {
-        const chatId = extra.from || msg.key?.remoteJid;
-        const command = String(extra.command || args?.[0] || 'vv').toLowerCase();
-        const sendToCurrentChat = command !== 'vv2';
+  async execute(sock, msg, args, extra) {
+    const chatId = extra.from || msg.key?.remoteJid;
+    const command = String(extra.command || '').toLowerCase();
+    const isVv2 = command === 'vv2';
+    const targetJid = isVv2 ? getSelfJid(sock) : chatId;
 
-        try {
-            const ctx = msg.message?.extendedTextMessage?.contextInfo
-                || msg.message?.imageMessage?.contextInfo
-                || msg.message?.videoMessage?.contextInfo
-                || msg.message?.documentMessage?.contextInfo
-                || msg.message?.stickerMessage?.contextInfo;
+    await handler(sock, msg, args, { chatId, targetJid });
 
-            if (!ctx?.quotedMessage) {
-                await sock.sendMessage(chatId, {
-                    text: `📥 Reply to a View Once message using *.${sendToCurrentChat ? 'vv' : 'vv2'}*.`,
-                }, { quoted: msg });
-                return;
-            }
+    if (isVv2) {
+      await sock.sendMessage(chatId, { text: '✅ View Once media sent to your DM.' }, { quoted: msg }).catch(() => {});
+    }
+  },
 
-            const originalId = ctx.stanzaId;
-            let original = originalId && global.viewOnceCache instanceof Map
-                ? global.viewOnceCache.get(String(originalId)) : null;
-
-            if (!original && originalId && sock.botStore?.loadMessage) {
-                const candidates = [...new Set([ctx.remoteJid, ctx.remoteJidAlt, chatId].filter(Boolean))];
-                for (const jid of candidates) {
-                    try {
-                        original = await sock.botStore.loadMessage(jid, String(originalId));
-                        if (original) break;
-                    } catch (_) { /* try next known JID */ }
-                }
-            }
-
-            // Prefer the immutable full message captured at messages.upsert. The
-            // contextInfo.quotedMessage can be a reduced preview without mediaKey.
-            const source = original?.message || ctx.quotedMessage;
-            const extracted = unwrapViewOnce(source);
-            if (!extracted) {
-                await sock.sendMessage(chatId, {
-                    text: '❌ I could not find View Once image, video, or audio data in that reply. Try replying directly to the original View Once message.',
-                }, { quoted: msg });
-                return;
-            }
-
-            const targetJid = sendToCurrentChat ? chatId : getSelfJid(sock);
-            if (!original?.message) {
-                throw new Error('The full original message was not found in the View Once cache. The quoted preview alone is not sufficient to decrypt this media. Reply to the original message after restarting the bot with this fix.');
-            }
-            const sent = await uploadAsNormalMedia(sock, targetJid, original, extracted);
-
-            // Only acknowledge after sendMessage has returned a real message key.
-            await sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } });
-            if (!sendToCurrentChat) {
-                await sock.sendMessage(chatId, {
-                    text: `✅ Media upload completed to your WhatsApp chat (${targetJid}). Message ID: ${sent.key.id}`,
-                }, { quoted: msg });
-            }
-        } catch (error) {
-            console.error('[VIEWONCE ERROR]', error?.stack || error);
-            await sock.sendMessage(chatId, {
-                text: `❌ Failed to reveal View Once media.\n\n${error?.message || 'Unknown error'}`,
-            }, { quoted: msg });
-        }
-    },
+  handler
 };

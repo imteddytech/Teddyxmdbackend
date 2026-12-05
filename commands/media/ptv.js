@@ -7,7 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
-const { downloadMediaMessage } = require('../../utils/baileys-bridge.js');
+const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const ffmpegPath = require('../../utils/ffmpegPath');
 const { getTempDir, deleteTempFile } = require('../../utils/tempManager');
 
