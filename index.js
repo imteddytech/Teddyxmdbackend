@@ -1350,10 +1350,9 @@ async function startTeddyxBot() {
             return false;
         })(),
         generateHighQualityLinkPreview: false,
-        // Full history sync can consume substantial memory/CPU on small hosts and
-        // delay live message delivery. Enable explicitly only when a history import is needed.
-        syncFullHistory: /^(1|true|yes|on)$/i.test(String(process.env.TEDDY_SYNC_FULL_HISTORY || 'false')),
-        downloadHistory: /^(1|true|yes|on)$/i.test(String(process.env.TEDDY_SYNC_FULL_HISTORY || 'false')),
+        // Full history from WhatsApp (sent when the device is linked), like WhatsApp Web.
+        syncFullHistory: true,
+        downloadHistory: true,
         msgRetryCounterCache,
         // Extra breathing room before a 408 fires on slower VPS/network conditions.
         connectTimeoutMs: 60000,
@@ -1422,8 +1421,6 @@ async function startTeddyxBot() {
     // ── Connection Updates ──────────────────────────────────────────────────────
     let _pairingCodeRequested = false
     sock.ev.on('connection.update', async (update) => {
-        // Ignore late events from a socket that has already been replaced.
-        if (global.currentSock !== sock || global._shutdownRequested) return
         const { connection, lastDisconnect, qr } = update
 
         // ── Pairing code flow: intercept QR and request a code instead ──────────
@@ -1827,7 +1824,12 @@ if (groupInvites.length > 0) {
 
     // ── Message Handler ────────────────────────────────────────────────────────
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return
+        // Baileys can deliver live messages as `notify`; some reconnect/replay paths
+        // surface recent messages as `append`. Process both, while the age/replay
+        // guards below prevent old history from triggering commands.
+        if (type !== 'notify' && type !== 'append') return
+
+        console.log(`[MESSAGES] upsert type=${type} count=${Array.isArray(messages) ? messages.length : 0}`)
 
         // Cache the untouched messages.upsert payload BEFORE any other handler
         // unwraps or mutates msg.message. .vv/.vv2 later resolves contextInfo.stanzaId
@@ -1888,9 +1890,6 @@ if (groupInvites.length > 0) {
             global._sReactQueueRunning = false
         }
 
-        // Status downloads/reactions are optional background work. Never let a slow
-        // status media download hold up ordinary incoming commands in the same batch.
-        setImmediate(() => { void (async () => {
         for (const msg of messages) {
             if (!msg.message || !msg.key?.id) continue
             const from = msg.key.remoteJid
@@ -1986,9 +1985,6 @@ if (groupInvites.length > 0) {
             }
         }
         // ── End Status Handler ─────────────────────────────────────────────────
-        })().catch((statusError) => {
-            log(`[ STATUS ] Background status pipeline error: ${statusError?.message || statusError}`, 'yellow')
-        }) })
 
         // Route commands
         for (const msg of messages) {
@@ -1998,7 +1994,14 @@ if (groupInvites.length > 0) {
             if (processedMessages.has(msg.key.id)) continue
 
             const MESSAGE_AGE_LIMIT = 5 * 60 * 1000
-            if (msg.messageTimestamp && (Date.now() - msg.messageTimestamp * 1000) > MESSAGE_AGE_LIMIT) continue
+            // protobuf Long timestamps are not reliably coercible with `* 1000`
+            // across Baileys versions. Normalize both numeric and Long-like values.
+            const rawTimestamp = msg.messageTimestamp
+            const timestampSeconds = rawTimestamp && typeof rawTimestamp === 'object'
+                ? Number(rawTimestamp.low ?? rawTimestamp.toNumber?.() ?? 0)
+                : Number(rawTimestamp || 0)
+            if (Number.isFinite(timestampSeconds) && timestampSeconds > 0 &&
+                (Date.now() - timestampSeconds * 1000) > MESSAGE_AGE_LIMIT) continue
 
             processedMessages.add(msg.key.id)
 
@@ -2022,13 +2025,9 @@ if (groupInvites.length > 0) {
                         || msg.message?.videoMessage?.caption
                         || ''
                     const isGrp = from.endsWith('@g.us')
-                    let groupName = null
-                    if (isGrp) {
-                        try {
-                            const meta = await handler.getGroupMetadata(sock, from)
-                            groupName = meta?.subject || null
-                        } catch (_) {}
-                    }
+                    // Logging must never wait on a WhatsApp group-metadata request.
+                    // The command handler fetches metadata when it actually needs it.
+                    const groupName = null
                     const dayz = moment(Date.now()).tz(tz).locale('en').format('dddd')
                     const timez = moment(Date.now()).tz(tz).locale('en').format('HH:mm:ss z')
                     const datez = moment(Date.now()).tz(tz).format('DD/MM/YYYY')
@@ -2060,9 +2059,9 @@ if (groupInvites.length > 0) {
             require('./commands/owner/autoread').readMessageIfEnabled(sock, msg).catch(() => {})
 
             // Handle command
-            Promise.resolve().then(() => handler.handleMessage(sock, msg)).catch(err => {
-                if (!err?.message?.includes('rate-overlimit') && !err?.message?.includes('not-authorized')) {
-                    log(`Message handler error: ${err?.stack || err?.message || err}`, 'red', true)
+            handler.handleMessage(sock, msg).catch(err => {
+                if (!err.message?.includes('rate-overlimit') && !err.message?.includes('not-authorized')) {
+                    log(`Message handler error: ${err.message}`, 'red', true)
                 }
             })
 
