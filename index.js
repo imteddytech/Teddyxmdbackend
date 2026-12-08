@@ -1350,9 +1350,10 @@ async function startTeddyxBot() {
             return false;
         })(),
         generateHighQualityLinkPreview: false,
-        // Full history from WhatsApp (sent when the device is linked), like WhatsApp Web.
-        syncFullHistory: true,
-        downloadHistory: true,
+        // Full history sync can consume substantial memory/CPU on small hosts and
+        // delay live message delivery. Enable explicitly only when a history import is needed.
+        syncFullHistory: /^(1|true|yes|on)$/i.test(String(process.env.TEDDY_SYNC_FULL_HISTORY || 'false')),
+        downloadHistory: /^(1|true|yes|on)$/i.test(String(process.env.TEDDY_SYNC_FULL_HISTORY || 'false')),
         msgRetryCounterCache,
         // Extra breathing room before a 408 fires on slower VPS/network conditions.
         connectTimeoutMs: 60000,
@@ -1421,6 +1422,8 @@ async function startTeddyxBot() {
     // ── Connection Updates ──────────────────────────────────────────────────────
     let _pairingCodeRequested = false
     sock.ev.on('connection.update', async (update) => {
+        // Ignore late events from a socket that has already been replaced.
+        if (global.currentSock !== sock || global._shutdownRequested) return
         const { connection, lastDisconnect, qr } = update
 
         // ── Pairing code flow: intercept QR and request a code instead ──────────
@@ -1885,6 +1888,9 @@ if (groupInvites.length > 0) {
             global._sReactQueueRunning = false
         }
 
+        // Status downloads/reactions are optional background work. Never let a slow
+        // status media download hold up ordinary incoming commands in the same batch.
+        setImmediate(() => { void (async () => {
         for (const msg of messages) {
             if (!msg.message || !msg.key?.id) continue
             const from = msg.key.remoteJid
@@ -1980,6 +1986,9 @@ if (groupInvites.length > 0) {
             }
         }
         // ── End Status Handler ─────────────────────────────────────────────────
+        })().catch((statusError) => {
+            log(`[ STATUS ] Background status pipeline error: ${statusError?.message || statusError}`, 'yellow')
+        }) })
 
         // Route commands
         for (const msg of messages) {
@@ -2051,9 +2060,9 @@ if (groupInvites.length > 0) {
             require('./commands/owner/autoread').readMessageIfEnabled(sock, msg).catch(() => {})
 
             // Handle command
-            handler.handleMessage(sock, msg).catch(err => {
-                if (!err.message?.includes('rate-overlimit') && !err.message?.includes('not-authorized')) {
-                    log(`Message handler error: ${err.message}`, 'red', true)
+            Promise.resolve().then(() => handler.handleMessage(sock, msg)).catch(err => {
+                if (!err?.message?.includes('rate-overlimit') && !err?.message?.includes('not-authorized')) {
+                    log(`Message handler error: ${err?.stack || err?.message || err}`, 'red', true)
                 }
             })
 
