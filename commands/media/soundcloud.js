@@ -7,7 +7,7 @@
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
-const { sendButtons } = require('gifted-btns');
+const { sendButtons } = require('../../utils/teddyButtons');
 const database = require('../../database');
 
 const RETRY_DELAY = 3000;

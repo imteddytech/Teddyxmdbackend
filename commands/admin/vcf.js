@@ -85,7 +85,7 @@ module.exports = {
             });
 
             // Write to temp file
-            const tempDir = path.join(os.tmpdir(), 'teddy-xmd-ultra-temp');
+            const tempDir = path.join(os.tmpdir(), 'june-x-temp');
             if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
 
             const safeName = groupName.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 40);

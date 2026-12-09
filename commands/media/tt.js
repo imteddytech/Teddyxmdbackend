@@ -2,6 +2,7 @@
 
 const axios = require('axios');
 const database = require('../../database');
+const APIs = require('../../utils/ai/api');
 
 const processedMessages = new Set();
 
@@ -9,7 +10,7 @@ const tiktokPattern = /https?:\/\/(?:(?:www|vm|vt|m)\.)?tiktok\.com\/\S+/i;
 
 module.exports = {
     name: 'tt',
-    aliases: ['tik'],
+    aliases: ['tik', 'tiktok'],
     category: 'media',
     description: 'Download TikTok videos without watermark',
     usage: '.tiktok <TikTok URL>',
@@ -38,34 +39,62 @@ module.exports = {
 
             await sock.sendMessage(from, { react: { text: '⏳', key: msg.key } });
 
-            const apiResponse = await axios.get('https://www.tikwm.com/api/', {
-                params: { url, hd: 1 },
-                timeout: 15000,
-                headers: { 'User-Agent': 'Mozilla/5.0' }
-            });
-
-            const { code, msg: apiMsg, data } = apiResponse.data;
-
-            if (code !== 0 || !data) {
-                console.error('[tiktok] API error:', apiMsg);
-                await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
-                return await sock.sendMessage(from, {
-                    text: `❌ Failed to fetch video: ${apiMsg || 'Unknown error'}. Try again later.`
-                }, { quoted: msg });
+            let videoUrl = null;
+            let imageUrls = [];
+            let primaryError = null;
+            try {
+                const apiResponse = await axios.get(
+                    `https://tikwm.com/api/?url=${encodeURIComponent(url)}&hd=1`,
+                    {
+                        timeout: 15000,
+                        headers: { 'User-Agent': 'Mozilla/5.0' }
+                    }
+                );
+                const body = apiResponse.data || {};
+                const data = body.data;
+                if (body.code === 0 && data) {
+                    videoUrl = data.hdplay || data.play || data.wmplay || null;
+                }
+                if (!videoUrl) primaryError = body.msg || 'Primary TikTok API returned no video URL';
+            } catch (error) {
+                primaryError = error.message || 'Primary TikTok API failed';
+                console.error('[tiktok] Primary API error:', primaryError);
             }
 
-            const videoUrl = data.hdplay || data.play || data.wmplay;
             if (!videoUrl) {
+                try {
+                    const fallback = await APIs.getKnightTikTokByUrl(url);
+                    videoUrl = fallback.videoUrl;
+                    imageUrls = fallback.images || [];
+                } catch (error) {
+                    console.error('[tiktok] KnightBot fallback failed:', error.message || error);
+                }
+            }
+
+            const botName = database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA';
+            if (!videoUrl && imageUrls.length) {
+                for (const [index, imageUrl] of imageUrls.slice(0, 10).entries()) {
+                    await sock.sendMessage(from, {
+                        image: { url: imageUrl },
+                        ...(index === 0 ? { caption: botName } : {})
+                    }, { quoted: msg });
+                }
+                await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
+                return;
+            }
+
+            if (!videoUrl) {
+                console.error('[tiktok] Both download APIs failed:', primaryError || 'no media URL');
                 await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
                 return await sock.sendMessage(from, {
-                    text: '❌ No download URL found for this video.'
+                    text: '❌ Failed to fetch video. Please try again later.'
                 }, { quoted: msg });
             }
 
             await sock.sendMessage(from, {
                 video: { url: videoUrl },
                 mimetype: 'video/mp4',
-                caption: database.getBotSetting('botName'),
+                caption: botName,
             }, { quoted: msg });
 
             await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });

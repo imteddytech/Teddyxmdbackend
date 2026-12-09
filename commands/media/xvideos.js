@@ -47,7 +47,7 @@ module.exports = {
         jid,
         {
           video,
-          caption: `${title || 'XVideos video'}\n${database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA-Ultra'}`,
+          caption: `${title || 'XVideos video'}\n${database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA'}`,
           mimetype: 'video/mp4',
           fileName: safeFileName(title, 'xvideos'),
         },

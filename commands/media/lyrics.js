@@ -1,7 +1,3 @@
-/**
- * Lyrics Finder — ravenn.site API
- */
-
 const axios = require('axios');
 const database = require('../../database');
 
@@ -25,27 +21,34 @@ module.exports = {
 
     try {
       const res = await axios.get(
-        `https://apiskeith2-production-3020.up.railway.app/search/lyrics?query=${encodeURIComponent(query)}`,
+        `https://api.nexray.eu.cc/search/lyrics?q=${encodeURIComponent(query)}`,
         { timeout: 15000 }
       );
 
-      if (!res.data?.status || !Array.isArray(res.data?.result) || res.data.result.length === 0) {
+      const r = res.data?.result;
+      const l = r?.lyrics;
+
+      let lyrics = typeof l === 'string' ? l : (l?.plain_lyrics || '');
+      if (!res.data?.status || !r || !lyrics || lyrics === '-') {
         return await sock.sendMessage(jid, {
           text: '❌ Could not find lyrics for that song. Try a different song name or spelling.'
         });
       }
 
-      const r = res.data.result[0];
-      let lyrics = r.lyrics || 'No lyrics found.';
-
+      lyrics = lyrics.trim();
       if (lyrics.length > 4000) {
         lyrics = lyrics.substring(0, 4000) + '...\n\n_Lyrics truncated — showing first part only_';
       }
 
+      const title  = r.title  || l?.track_name  || l?.name || 'Unknown Title';
+      const artist = r.artist || l?.artist_name || 'Unknown Artist';
+      const album  = l?.album_name;
+
       const caption =
-        `🎵 *${r.song || 'Unknown Title'}*\n` +
-        `👤 *Artist:* ${r.artist || 'Unknown Artist'}\n\n` +
-        `📝 *Lyrics:*\n${lyrics}\n\n` +
+        `🎵 *${title}*\n` +
+        `👤 *Artist:* ${artist}\n` +
+        (album ? `💿 *Album:* ${album}\n` : '') +
+        `\n📝 *Lyrics:*\n${lyrics}\n\n` +
         `_Fetched by ${database.getBotSetting('botName')}_`;
 
       if (r.thumbnail) {

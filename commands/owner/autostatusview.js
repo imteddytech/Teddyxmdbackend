@@ -1,45 +1,56 @@
-const { loadSettings, saveSettings } = require('../../database');
+'use strict';
+
+const database = require('../../database');
+const stealthMode = require('../../utils/stealthMode');
+
+function statusLine(enabled) {
+    const state = enabled ? '🟢 ON' : '🔴 OFF';
+    const stealthNote = enabled && stealthMode.isEnabled()
+        ? '\n⚠️ Stealth mode is ON, so read receipts are blocked. Use .stealth off to let statuses be marked viewed.'
+        : '';
+    return `👁️ *AUTO STATUS VIEW*\n━━━━━━━━━━━━\nSTATUS: ${state}${stealthNote}\n━━━━━━━━━━━━`;
+}
 
 module.exports = {
     name: 'autostatusview',
-    aliases: ['asv', 'viewstatus', 'statusview', 'autoviewstatus'],
+    aliases: ['asv', 'viewstatus', 'statusview'],
     category: 'owner',
     description: 'Auto-view WhatsApp statuses',
     usage: '.autostatusview <on/off/get>',
     ownerOnly: true,
 
-    async execute(sock, msg, args, extra) {
+    async execute(sock, msg, args = [], extra) {
         try {
-            const settings = loadSettings();
-            const opt = (args[0] || '').toLowerCase();
+            const opt = String(args[0] || '').toLowerCase();
+            const enabled = !!database.getBotSetting('autoStatusView');
 
             if (!opt) {
                 return extra.reply(
-                    `👁️ *AUTO STATUS VIEW*\n━━━━━━━━━━━━\n` +
-                    `STATUS: ${settings.enabled ? '🟢 ON' : '🔴 OFF'}\n━━━━━━━━━━━━\n` +
+                    `${statusLine(enabled)}\n` +
                     ` ✧ autostatusview on\n ✧ autostatusview off\n ✧ autostatusview get`
                 );
             }
 
             if (opt === 'on') {
-                settings.enabled = true;
-                saveSettings(settings);
-                return extra.reply('👁️ *Auto Status View turned ON*');
+                database.setBotSetting('autoStatusView', true);
+                const stealthNote = stealthMode.isEnabled()
+                    ? '\n⚠️ Stealth mode is ON and blocks read receipts. Run .stealth off for statuses to be marked viewed.'
+                    : '';
+                return extra.reply(`👁️ *Auto Status View turned ON*${stealthNote}`);
             }
 
             if (opt === 'off') {
-                settings.enabled = false;
-                saveSettings(settings);
+                database.setBotSetting('autoStatusView', false);
                 return extra.reply('👁️ *Auto Status View turned OFF*');
             }
 
             if (opt === 'get') {
-                return extra.reply(`📌 View: *${settings.enabled ? 'ON' : 'OFF'}*`);
+                return extra.reply(statusLine(enabled));
             }
 
             return extra.reply('⚠️ Use .autostatusview <on/off/get>');
         } catch (error) {
             await extra.reply(`❌ Error: ${error.message}`);
         }
-    }
+    },
 };

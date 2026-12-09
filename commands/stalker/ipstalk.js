@@ -1,4 +1,4 @@
-const APIs = require('../../utils/api');
+const APIs = require('../../utils/ai/api');
 const database = require('../../database');
 const getFooter = () => `Powered by ${database.getBotSetting('botName')}`;
 

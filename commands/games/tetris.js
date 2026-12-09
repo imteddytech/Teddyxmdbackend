@@ -2,7 +2,7 @@
  * .tetris — live Tetris canvas mini-app.
  *
  * Restored from peace-amani/norah (commands/games/tetris.js) — that file was
- * string-obfuscated; this is the fully decoded, de-obfuscated port to TEDDY-XMD-ULTRA
+ * string-obfuscated; this is the fully decoded, de-obfuscated port to June-X
  * Ultra's command shape (CommonJS + execute(sock, msg, args, extra)).
  *
  * HOW IT WORKS: the bot ships a small self-contained HTML5 Tetris game

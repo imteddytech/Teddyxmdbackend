@@ -2,7 +2,7 @@
  * Joke Command - Send random jokes
  */
 
-const APIs = require('../../utils/api');
+const APIs = require('../../utils/ai/api');
 
 module.exports = {
   name: 'joke',

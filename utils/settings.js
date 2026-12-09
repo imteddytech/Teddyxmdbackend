@@ -20,7 +20,7 @@ const DEFAULTS = {
   prefix:    '.',
   botName:   'TEDDY-XMD-ULTRA',
   timezone:  'Africa/Nairobi',
-  menuStyle: '4',
+  menuStyle: '3',
   fontStyle: 'normal',
 };
 

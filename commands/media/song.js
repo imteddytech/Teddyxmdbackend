@@ -1,18 +1,30 @@
 const yts = require('yt-search');
-const APIs = require('../../utils/api');
+const APIs = require('../../utils/ai/api');
+
+async function searchYouTube(query) {
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            return await yts(query);
+        } catch (error) {
+            lastError = error;
+            if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 800));
+        }
+    }
+    throw lastError || new Error('YouTube search failed');
+}
 
 module.exports = {
     name: 'play',
-    aliases: ['song', 'yta'],
+    aliases: ['song', 'yta', 'ytmp3', 'song3'],
     category: 'media',
     description: 'Download audio from YouTube',
-    usage: '.play <song name or URL>',
+    usage: '.play <song name or YouTube URL>',
 
     async execute(sock, msg, args, extra) {
+        const chatId = extra?.from || msg?.key?.remoteJid;
         try {
-            const chatId = extra.from;
-            const searchQuery = args.join(' ').trim();
-
+            const searchQuery = Array.isArray(args) ? args.join(' ').trim() : String(args ?? '').trim();
             if (!searchQuery) {
                 return await sock.sendMessage(chatId, {
                     text: '🎵 Please provide a song name or YouTube URL.'
@@ -23,105 +35,87 @@ module.exports = {
                 react: { text: '🎼', key: msg.key }
             });
 
-            const isUrl = searchQuery.startsWith('http://') || searchQuery.startsWith('https://');
-            let videoUrl = searchQuery;
+            const isUrl = /^https?:\/\//i.test(searchQuery);
+            let videoUrl;
             let title = null;
 
-            // --- Metadata extraction (yts, best-effort) ---
-            if (!isUrl) {
-                const { videos } = await yts(searchQuery);
-                if (!videos || videos.length === 0) {
+            if (isUrl) {
+                const videoId = APIs.extractYouTubeId(searchQuery);
+                if (!videoId) {
+                    return await sock.sendMessage(chatId, {
+                        text: '❌ Please provide a valid YouTube video URL or a song name.'
+                    }, { quoted: msg });
+                }
+                videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+                try {
+                    const metadata = await searchYouTube({ videoId });
+                    if (typeof metadata?.title === 'string') title = metadata.title;
+                } catch { /* title lookup is optional; the downloader can still proceed */ }
+            } else {
+                const searchResult = await searchYouTube(searchQuery);
+                const videos = Array.isArray(searchResult?.videos) ? searchResult.videos : [];
+                const video = videos.find(item => item && typeof item.url === 'string' && APIs.extractYouTubeId(item.url));
+                if (!video) {
                     return await sock.sendMessage(chatId, {
                         text: '❌ No songs found for that search.'
                     }, { quoted: msg });
                 }
-                const found = videos[0];
-                videoUrl = found.url;
-                title = found.title;
-            } else {
-                try {
-                    const ytId = APIs.extractYouTubeId(videoUrl);
-                    if (ytId) {
-                        const result = await yts({ videoId: ytId });
-                        if (result && result.title) {
-                            title = result.title;
-                        }
-                    }
-                } catch (e) {}
+                videoUrl = video.url;
+                title = typeof video.title === 'string' ? video.title.trim() : null;
             }
 
-            // --- Audio download ---
-            // Tries each API in order, stops at first success.
-            // getIzumiDownloadByUrl = apissupreme first, Apix fallback built in.
-            const apiFns = [
-                () => APIs.getIzumiDownloadByUrl(videoUrl),
-                () => APIs.getEliteProTechDownloadByUrl(videoUrl),
-                () => APIs.getIzumiDownloadByQuery(searchQuery),
-            ];
-
-            let audioData = null;
-            for (const fn of apiFns) {
-                try {
-                    const result = await fn();
-                    if (result && result.download) {
-                        audioData = result;
-                        break;
-                    }
-                } catch (e) {
-                    continue;
-                }
-            }
-
-            if (!audioData || !audioData.download) {
+            const audioData = await APIs.getSupremeYouTubeAudioByUrl(videoUrl);
+            const download = typeof audioData?.download === 'string' && /^https?:\/\//i.test(audioData.download)
+                ? audioData.download
+                : null;
+            if (!download) {
                 return await sock.sendMessage(chatId, {
                     text: '❌ Failed to fetch audio. Please try again later.'
                 }, { quoted: msg });
             }
 
-            // Use title from API if yts didn't find one
-            const finalTitle = title || audioData.title || 'Unknown Title';
-            const safeTitle = finalTitle.replace(/[^\w\s\-()]/g, '').trim() || 'audio';
-
-            // --- Send title/status first ---
-            await sock.sendMessage(chatId, {
-                text: `_${finalTitle}_`
-            });
-
-            // --- Send as AUDIO (playable in-chat player) ---
-            // Tries the main link, then the raw CDN fallback link if there is one
-            const sources = [...new Set([audioData.download, audioData.fallback].filter(Boolean))];
+            const finalTitle = String(title || audioData.title || 'Unknown Title').trim() || 'Unknown Title';
+            const safeTitle = finalTitle.replace(/[^\w\s\-()]/g, '').trim().slice(0, 100) || 'audio';
+            const sources = [...new Set([download, audioData.fallback].filter(source =>
+                typeof source === 'string' && /^https?:\/\//i.test(source)
+            ))];
             let workingUrl = null;
-            let lastErr;
-
-            for (const src of sources) {
+            let lastError;
+            for (const source of sources) {
                 try {
                     await sock.sendMessage(chatId, {
-                        audio: { url: src },
+                        audio: { url: source },
                         mimetype: 'audio/mpeg',
                         fileName: `${safeTitle}.mp3`,
                         ptt: false
                     }, { quoted: msg });
-                    workingUrl = src;
+                    workingUrl = source;
                     break;
-                } catch (err) {
-                    lastErr = err;
+                } catch (error) {
+                    lastError = error;
                 }
             }
+            if (!workingUrl) throw lastError || new Error('Audio delivery failed');
 
-            if (!workingUrl) throw lastErr || new Error('audio send failed');
-
-            // --- Send as DOCUMENT (downloadable file) using the link that worked ---
-            await sock.sendMessage(chatId, {
-                document: { url: workingUrl },
-                mimetype: 'audio/mpeg',
-                fileName: `${safeTitle}.mp3`
-            }, { quoted: msg });
-
+            // Sending the playable audio is the success condition; the document is optional.
+            try {
+                await sock.sendMessage(chatId, {
+                    document: { url: workingUrl },
+                    mimetype: 'audio/mpeg',
+                    fileName: `${safeTitle}.mp3`
+                }, { quoted: msg });
+            } catch (documentError) {
+                console.error(`[play] optional document copy failed: ${APIs.safeErrorMessage(documentError)}`);
+            }
         } catch (error) {
-            console.error('Error in play/song command:', error);
-            await sock.sendMessage(msg.key.remoteJid, {
-                text: '❌ Download failed. Please try again later.'
-            }, { quoted: msg });
+            console.error(`[play] download failed: ${APIs.safeErrorMessage(error)}`);
+            try {
+                await sock.sendMessage(chatId, {
+                    text: '❌ Download failed. Please try again later.'
+                }, { quoted: msg });
+            } catch (replyError) {
+                console.error(`[play] could not send failure reply: ${APIs.safeErrorMessage(replyError)}`);
+            }
         }
     }
 };

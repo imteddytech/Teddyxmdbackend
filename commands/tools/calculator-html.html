@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scientific Calculator</title>
+<style>
+  :root { --bg:#0b1020; --panel:#141b31; --panel2:#1b2540; --text:#edf2ff; --muted:#91a0c4; --accent:#7c9cff; --accent2:#9c7cff; --danger:#ff7f9e; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; padding:24px; color:var(--text); background:radial-gradient(circle at 20% 0%,#202f61 0,#0b1020 42%,#070a14 100%); font-family:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif; }
+  .app { width:min(560px,100%); }
+  .brand { display:flex; justify-content:space-between; align-items:end; margin:0 4px 12px; }
+  h1 { margin:0; font-size:1.25rem; letter-spacing:.02em; }
+  .brand small { color:var(--muted); }
+  .calculator { padding:18px; border:1px solid #2c3961; border-radius:26px; background:linear-gradient(145deg,rgba(25,34,62,.97),rgba(11,16,33,.97)); box-shadow:0 24px 70px #0008, inset 0 1px #ffffff0d; }
+  .screen { min-height:118px; padding:17px 18px; border-radius:18px; background:#080d1c; border:1px solid #273352; text-align:right; overflow:hidden; }
+  #expression { width:100%; border:0; outline:0; background:transparent; color:var(--text); text-align:right; font:500 1.45rem/1.4 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  #expression::placeholder { color:#617096; }
+  #result { min-height:31px; margin-top:8px; color:#8fa9ff; font:700 1.5rem/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; white-space:nowrap; overflow:auto; }
+  .toolbar { display:flex; gap:8px; margin:14px 0 10px; }
+  button { border:0; color:var(--text); cursor:pointer; font:600 .95rem inherit; transition:transform .08s,filter .15s,background .15s; }
+  button:hover { filter:brightness(1.16); } button:active { transform:scale(.96); }
+  .toggle { flex:0 0 auto; padding:9px 13px; border-radius:10px; background:var(--panel2); color:#b8c5e7; }
+  .toggle.active { background:#30467e; color:#fff; }
+  .history-label { margin-left:auto; color:var(--muted); font-size:.82rem; align-self:center; }
+  .keys { display:grid; grid-template-columns:repeat(5,1fr); gap:9px; }
+  .key { min-height:50px; border-radius:13px; background:#202b4b; box-shadow:inset 0 1px #ffffff0b; }
+  .key.function { color:#c3ccff; background:#252f56; font-size:.86rem; }
+  .key.operator { background:#303e69; color:#dce3ff; font-size:1.1rem; }
+  .key.equals { grid-column:span 2; background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; font-size:1.15rem; }
+  .key.clear { color:#ffd4df; background:#5a2944; }
+  .history { display:none; max-height:150px; overflow:auto; margin-top:12px; padding:8px; border-radius:14px; background:#080d1c; border:1px solid #273352; }
+  .history.open { display:block; }
+  .entry { padding:7px 8px; border-bottom:1px solid #202b45; cursor:pointer; text-align:right; }
+  .entry:last-child { border-bottom:0; }.entry .expr { color:var(--muted); font-size:.8rem; }.entry .ans { color:#b7c6ff; margin-top:2px; }
+  .hint { margin:12px 4px 0; color:var(--muted); font-size:.78rem; text-align:center; }
+  @media (max-width:430px) { body{padding:12px}.calculator{padding:12px;border-radius:20px}.keys{gap:7px}.key{min-height:46px}.screen{min-height:108px} }
+</style>
+</head>
+<body>
+<main class="app">
+  <div class="brand"><h1>Scientific Calculator</h1><small>fast · private · offline</small></div>
+  <section class="calculator" aria-label="Scientific calculator">
+    <div class="screen">
+      <input id="expression" autocomplete="off" spellcheck="false" placeholder="Try: sin(30) + √(16)" aria-label="Expression">
+      <div id="result" aria-live="polite">0</div>
+    </div>
+    <div class="toolbar">
+      <button class="toggle active" id="angle" type="button">DEG</button>
+      <button class="toggle" id="historyBtn" type="button">History</button>
+      <span class="history-label">Enter to calculate · Esc to clear</span>
+    </div>
+    <div class="keys">
+      <button class="key function" data-insert="sin(" type="button">sin</button>
+      <button class="key function" data-insert="cos(" type="button">cos</button>
+      <button class="key function" data-insert="tan(" type="button">tan</button>
+      <button class="key function" data-insert="ln(" type="button">ln</button>
+      <button class="key function" data-insert="log(" type="button">log</button>
+      <button class="key function" data-insert="asin(" type="button">sin⁻¹</button>
+      <button class="key function" data-insert="acos(" type="button">cos⁻¹</button>
+      <button class="key function" data-insert="atan(" type="button">tan⁻¹</button>
+      <button class="key function" data-insert="sqrt(" type="button">√</button>
+      <button class="key function" data-insert="abs(" type="button">abs</button>
+      <button class="key function" data-insert="π" type="button">π</button>
+      <button class="key function" data-insert="e" type="button">e</button>
+      <button class="key function" data-insert="Ans" type="button">Ans</button>
+      <button class="key function" data-insert="^2" type="button">x²</button>
+      <button class="key function" data-insert="^" type="button">xʸ</button>
+      <button class="key clear" data-action="clear" type="button">AC</button>
+      <button class="key operator" data-action="backspace" type="button">⌫</button>
+      <button class="key operator" data-insert="(" type="button">(</button>
+      <button class="key operator" data-insert=")" type="button">)</button>
+      <button class="key operator" data-insert="/" type="button">÷</button>
+      <button class="key" data-insert="7" type="button">7</button>
+      <button class="key" data-insert="8" type="button">8</button>
+      <button class="key" data-insert="9" type="button">9</button>
+      <button class="key operator" data-insert="*" type="button">×</button>
+      <button class="key function" data-insert="%" type="button">%</button>
+      <button class="key" data-insert="4" type="button">4</button>
+      <button class="key" data-insert="5" type="button">5</button>
+      <button class="key" data-insert="6" type="button">6</button>
+      <button class="key operator" data-insert="-" type="button">−</button>
+      <button class="key function" data-insert="!" type="button">n!</button>
+      <button class="key" data-insert="1" type="button">1</button>
+      <button class="key" data-insert="2" type="button">2</button>
+      <button class="key" data-insert="3" type="button">3</button>
+      <button class="key operator" data-insert="+" type="button">+</button>
+      <button class="key equals" data-action="calculate" type="button">=</button>
+      <button class="key" data-insert="0" type="button">0</button>
+      <button class="key" data-insert="." type="button">.</button>
+    </div>
+    <div id="history" class="history" aria-label="Calculation history"></div>
+  </section>
+  <p class="hint">Supports + − × ÷ powers, factorials, percentages, trig, logs, roots, constants, and parentheses.</p>
+</main>
+<script>
+'use strict';
+const input = document.querySelector('#expression');
+const result = document.querySelector('#result');
+const angleButton = document.querySelector('#angle');
+const historyButton = document.querySelector('#historyBtn');
+const historyPanel = document.querySelector('#history');
+let degrees = true;
+let answer = 0;
+const history = [];
+
+function tokenize(source) {
+  const tokens = []; let i = 0;
+  while (i < source.length) {
+    if (/\s/.test(source[i])) { i++; continue; }
+    const number = source.slice(i).match(/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/i);
+    if (number) { tokens.push({type:'number', value:Number(number[0])}); i += number[0].length; continue; }
+    const name = source.slice(i).match(/^[a-zA-Z]+/);
+    if (name) { tokens.push({type:'name', value:name[0].toLowerCase()}); i += name[0].length; continue; }
+    const ch = source[i];
+    if ('+-*/^(),!%'.includes(ch)) { tokens.push({type:ch, value:ch}); i++; continue; }
+    if (ch === 'π') { tokens.push({type:'name', value:'pi'}); i++; continue; }
+    throw new Error('Unknown character');
+  }
+  return tokens;
+}
+function factorial(n) {
+  if (!Number.isFinite(n) || n < 0 || n > 170 || !Number.isInteger(n)) throw new Error('Factorial needs a whole number');
+  let out = 1; for (let i=2;i<=n;i++) out *= i; return out;
+}
+function parse(source) {
+  const t = tokenize(source); let p = 0;
+  const peek = () => t[p]?.type;
+  const eat = type => { if (peek() !== type) throw new Error('Expected ' + type); return t[p++]; };
+  const primary = () => {
+    if (peek() === 'number') return t[p++].value;
+    if (peek() === '(') { eat('('); const v=expression(); eat(')'); return v; }
+    if (peek() === 'name') {
+      const name=t[p++].value;
+      if (name==='pi') return Math.PI; if (name==='e') return Math.E; if (name==='ans') return answer;
+      if (peek() !== '(') throw new Error('Function needs parentheses'); eat('('); const v=expression(); eat(')');
+      const rad = degrees ? v*Math.PI/180 : v;
+      const funcs = {sin:Math.sin, cos:Math.cos, tan:Math.tan, asin:Math.asin, acos:Math.acos, atan:Math.atan, sqrt:Math.sqrt, abs:Math.abs, ln:Math.log, log:Math.log10};
+      if (!funcs[name]) throw new Error('Unknown function');
+      const out = funcs[name](['asin','acos','atan'].includes(name) ? (degrees ? v*Math.PI/180 : v) : (['sin','cos','tan'].includes(name) ? rad : v));
+      return ['asin','acos','atan'].includes(name) && degrees ? out*180/Math.PI : out;
+    }
+    throw new Error('Incomplete expression');
+  };
+  const postfix = () => { let v=primary(); while (peek()==='!' || peek()==='%') { const op=t[p++].type; v=op==='!'?factorial(v):v/100; } return v; };
+  const unary = () => { if (peek()==='+') {eat('+'); return unary();} if (peek()==='-') {eat('-'); return -unary();} return postfix(); };
+  const power = () => { const left=unary(); if (peek()==='^') {eat('^'); return Math.pow(left,power());} return left; };
+  const term = () => { let v=power(); while (peek()==='*'||peek()==='/') { const op=t[p++].type, r=power(); v=op==='*'?v*r:v/r; } return v; };
+  const expression = () => { let v=term(); while (peek()==='+'||peek()==='-') { const op=t[p++].type, r=term(); v=op==='+'?v+r:v-r; } return v; };
+  if (!t.length) throw new Error('Enter an expression'); const value=expression(); if (p!==t.length) throw new Error('Unexpected input'); if (!Number.isFinite(value)) throw new Error('Result is not finite'); return value;
+}
+function format(value) { return new Intl.NumberFormat('en-US',{maximumSignificantDigits:12}).format(value); }
+function calculate() {
+  try { const expr=input.value.trim(); const value=parse(expr); answer=value; result.textContent=format(value); history.unshift({expr, value:format(value)}); history.splice(12); renderHistory(); }
+  catch (e) { result.textContent=e.message; }
+}
+function renderHistory() { historyPanel.innerHTML=history.map((h,i)=>`<div class="entry" data-history="${i}"><div class="expr">${escapeHtml(h.expr)}</div><div class="ans">= ${h.value}</div></div>`).join(''); }
+function escapeHtml(s) { return s.replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[c])); }
+function insert(value) { const start=input.selectionStart, end=input.selectionEnd; input.value=input.value.slice(0,start)+value+input.value.slice(end); input.focus(); input.setSelectionRange(start+value.length,start+value.length); result.textContent='0'; }
+document.querySelectorAll('[data-insert]').forEach(btn=>btn.addEventListener('click',()=>insert(btn.dataset.insert)));
+document.querySelector('[data-action="clear"]').addEventListener('click',()=>{input.value='';result.textContent='0';input.focus();});
+document.querySelector('[data-action="backspace"]').addEventListener('click',()=>{const s=input.selectionStart,e=input.selectionEnd; if(s!==e) insert(''); else if(s>0){input.value=input.value.slice(0,s-1)+input.value.slice(e);input.focus();input.setSelectionRange(s-1,s-1);}});
+document.querySelector('[data-action="calculate"]').addEventListener('click',calculate);
+angleButton.addEventListener('click',()=>{degrees=!degrees;angleButton.textContent=degrees?'DEG':'RAD';angleButton.classList.toggle('active',degrees);});
+historyButton.addEventListener('click',()=>historyPanel.classList.toggle('open'));
+historyPanel.addEventListener('click',e=>{const item=e.target.closest('[data-history]');if(item){input.value=history[Number(item.dataset.history)].expr;input.focus();}});
+input.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();calculate();} if(e.key==='Escape'){input.value='';result.textContent='0';}});
+</script>
+</body>
+</html>

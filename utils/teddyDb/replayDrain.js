@@ -8,12 +8,12 @@
  * always pass. This prevents stale replay traffic from blocking live commands.
  */
 
-const INITIAL_DRAIN_MS = Math.max(10_000, Number(process.env.TEDDY_REPLAY_DRAIN_MS) || 45_000);
-const MAX_DRAIN_MS = Math.max(INITIAL_DRAIN_MS, Number(process.env.TEDDY_REPLAY_DRAIN_MAX_MS) || 180_000);
-const OLD_MESSAGE_MS = Math.max(5_000, Number(process.env.TEDDY_REPLAY_AGE_MS) || 30_000);
-const BURST_THRESHOLD = Math.max(5, Number(process.env.TEDDY_REPLAY_BURST_THRESHOLD) || 15);
-const BURST_EXTENSION_MS = Math.max(1_000, Number(process.env.TEDDY_REPLAY_EXTENSION_MS) || 8_000);
-const QUIET_WINDOWS_REQUIRED = Math.max(1, Number(process.env.TEDDY_REPLAY_QUIET_WINDOWS) || 3);
+const INITIAL_DRAIN_MS = Math.max(10_000, Number((process.env.TEDDY_REPLAY_DRAIN_MS ?? process.env.TEDDY_REPLAY_DRAIN_MS)) || 45_000);
+const MAX_DRAIN_MS = Math.max(INITIAL_DRAIN_MS, Number((process.env.TEDDY_REPLAY_DRAIN_MAX_MS ?? process.env.TEDDY_REPLAY_DRAIN_MAX_MS)) || 180_000);
+const OLD_MESSAGE_MS = Math.max(5_000, Number((process.env.TEDDY_REPLAY_AGE_MS ?? process.env.TEDDY_REPLAY_AGE_MS)) || 30_000);
+const BURST_THRESHOLD = Math.max(5, Number((process.env.TEDDY_REPLAY_BURST_THRESHOLD ?? process.env.TEDDY_REPLAY_BURST_THRESHOLD)) || 15);
+const BURST_EXTENSION_MS = Math.max(1_000, Number((process.env.TEDDY_REPLAY_EXTENSION_MS ?? process.env.TEDDY_REPLAY_EXTENSION_MS)) || 8_000);
+const QUIET_WINDOWS_REQUIRED = Math.max(1, Number((process.env.TEDDY_REPLAY_QUIET_WINDOWS ?? process.env.TEDDY_REPLAY_QUIET_WINDOWS)) || 3);
 
 let active = false;
 let openedAt = 0;

@@ -1,5 +1,5 @@
 /**
- * TEDDY-XMD-ULTRA Ultra — Web Chat text/media helpers (utils/webChatText.js)
+ * TEDDY-XMD-ULTRA — Web Chat text/media helpers (utils/webChatText.js)
  *
  * Pure functions shared by the web chat server (webChat.js) and the
  * search/phonebook store (webChatStore.js). No I/O in here.
@@ -9,14 +9,18 @@
 const MEDIA_MAP = {
     imageMessage: 'image',
     videoMessage: 'video',
+    ptvMessage: 'video',            // video note ("video bubble"), common as a status
     audioMessage: 'audio',
     stickerMessage: 'sticker',
+    lottieStickerMessage: 'sticker',
     documentMessage: 'document',
 };
 
 const MEDIA_LABELS = {
     imageMessage: '🖼️ Photo',
     videoMessage: '🎬 Video',
+    ptvMessage: '🎬 Video note',
+    lottieStickerMessage: '🩹 Sticker',
     audioMessage: '🎵 Audio',
     stickerMessage: '🩹 Sticker',
     documentMessage: '📄 Document',
@@ -30,6 +34,21 @@ const MEDIA_LABELS = {
     pollUpdateMessage: '📊 Poll vote',
     reactionMessage: '❤️ Reaction',
     editedMessage: '✏️ Edited message',
+};
+
+const OTHER_LABELS = {
+    albumMessage: '🖼️ Album',
+    eventMessage: '📅 Event',
+    pollCreationMessage: '📊 Poll',
+    pollCreationMessageV2: '📊 Poll',
+    pollCreationMessageV3: '📊 Poll',
+    buttonsMessage: '💬 Buttons',
+    templateMessage: '💬 Template',
+    listMessage: '💬 List',
+    interactiveMessage: '💬 Interactive',
+    productMessage: '🛍️ Product',
+    orderMessage: '🧾 Order',
+    invoiceMessage: '🧾 Invoice',
 };
 
 const DEFAULT_MIME = {
@@ -61,14 +80,15 @@ function unwrapMessage(m) {
             inner.viewOnceMessageV2?.message ||
             inner.viewOnceMessageV2Extension?.message ||
             inner.documentWithCaptionMessage?.message ||
-            inner.editedMessage?.message;
+            inner.editedMessage?.message ||
+            inner.deviceSentMessage?.message;
         if (!next) break;
         inner = next;
     }
     return inner;
 }
 
-// Mathematical Bold Italic letters (𝑻𝒉𝒆 𝒎𝒆𝒔𝒔𝒂𝒈𝒆), used for Teddy's own notices.
+// Mathematical Bold Italic letters (𝑻𝒉𝒆 𝒎𝒆𝒔𝒔𝒂𝒈𝒆), used for TEDDY's own notices.
 function boldItalic(text) {
     return String(text).replace(/[A-Za-z]/g, (c) => {
         const code = c.charCodeAt(0);
@@ -108,8 +128,8 @@ function secretEditOf(inner) {
 }
 
 const NOTICE_TEXT = {
-    deleted: boldItalic('The message above was deleted but Teddy got you covered') + ' 😂',
-    edited: boldItalic('The message above was edited but Teddy got you covered') + ' ✏️',
+    deleted: boldItalic('The message above was deleted but TEDDY-XMD got you covered') + ' 😂',
+    edited: boldItalic('The message above was edited but TEDDY-XMD got you covered') + ' ✏️',
 };
 
 function messageText(msg) {
@@ -128,7 +148,7 @@ function messageText(msg) {
         return `📞 Missed ${c.isVideo ? 'video' : 'voice'} call`;
     }
     if (inner.protocolMessage) {
-        // Delete-for-everyone and edit notices read as Teddy notes, not system messages.
+        // Delete-for-everyone and edit notices read as June notes, not system messages.
         const t = protoTypeOf(inner.protocolMessage);
         if (t === 0) return NOTICE_TEXT.deleted;
         if (t === 14) return NOTICE_TEXT.edited;
@@ -136,6 +156,11 @@ function messageText(msg) {
     }
     if (secretEditOf(inner)) return NOTICE_TEXT.edited;
     if (msg.messageStubType != null) return '⚙️ Notification';
+    // Types we have no renderer for still get a label, so a status reads as
+    // something rather than a bare "unsupported message" line.
+    for (const [key, label] of Object.entries(OTHER_LABELS)) {
+        if (inner[key]) return label;
+    }
     return '· Unsupported message ·';
 }
 
@@ -154,6 +179,27 @@ function extractMedia(inner) {
         }
     }
     return null;
+}
+
+// WhatsApp usually ships 64 amplitude bytes with a voice note. Some senders send
+// none, which left the player with no bars at all. Draw a stable pseudo-waveform
+// from the message id instead: it looks like a voice note, never changes between
+// renders, and gives the same seek target.
+function synthWaveform(seed, bars = 44) {
+    let h = 2166136261;
+    const str = String(seed || '');
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    const out = [];
+    for (let i = 0; i < bars; i++) {
+        h ^= h << 13; h ^= h >>> 17; h ^= h << 5; h |= 0;
+        const base = 26 + (Math.abs(h) % 42);
+        const shape = Math.sin((i / Math.max(1, bars - 1)) * Math.PI) * 24;
+        out.push(Math.max(10, Math.min(99, Math.round(base + shape))));
+    }
+    return out;
 }
 
 function msgTs(m) {
@@ -328,7 +374,9 @@ function slimMessage(m, meta, meJids) {
             mime: media.mime,
             fileName: media.fileName,
             seconds: typeof media.content?.seconds === 'number' ? media.content.seconds : null,
-            waveform: media.content?.waveform ? Array.from(media.content.waveform) : null,
+            waveform: media.kind === 'audio'
+                ? (media.content?.waveform ? Array.from(media.content.waveform) : synthWaveform(m?.key?.id))
+                : null,
         } : null,
         status: meta && meta.status != null ? meta.status : null,
         reactions: reactions.map((r) => ({
@@ -371,4 +419,5 @@ module.exports = {
     protoTypeOf,
     secretEditOf,
     slimMessage,
+    synthWaveform,
 };

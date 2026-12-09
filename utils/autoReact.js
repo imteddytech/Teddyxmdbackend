@@ -1,5 +1,5 @@
 /**
- * Auto-React settings backed by Teddy X's existing SQLite bot_settings system.
+ * Auto-React settings backed by June X's existing SQLite bot_settings system.
  *
  * The individual keys are intentional: bot_settings is the established
  * settings mechanism and lets updates preserve every unrelated Auto-React

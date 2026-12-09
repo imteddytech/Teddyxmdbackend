@@ -82,7 +82,7 @@ async function downloadVideo(url) {
 
 module.exports = {
   name: 'snapchat',
-  // `sc` belongs to TEDDY-XMD-ULTRA's existing SoundCloud command and is intentionally preserved.
+  // `sc` belongs to June-X's existing SoundCloud command and is intentionally preserved.
   aliases: ['snap'],
   category: 'media',
   description: 'Download Snapchat Spotlight videos',
@@ -110,7 +110,7 @@ module.exports = {
         jid,
         {
           video,
-          caption: `Snapchat Spotlight\n${database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA-Ultra'}`,
+          caption: `Snapchat Spotlight\n${database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA'}`,
           mimetype: 'video/mp4',
         },
         { quoted: msg },

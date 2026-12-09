@@ -1,15 +1,7 @@
-/**
- * A WhatsApp Bot
- * Built on Baileys | Inspired by TEDDY-XMD-ULTRA structure
- */
-// ─── Nuclear shutdown chain — MUST run first ────────────────────────────────
-// If .shutdown was triggered before the last restart, this re-kills the
-// process (exit 44) until the 3-kill chain is complete (utils/shutdown.js).
-// Synchronous, fail-open, zero heavy deps — no other line of index.js runs
-// during an active chain.
-require('./utils/shutdown').enforceShutdownChain();
+require('./utils/text/redactLogPaths').install();
 
-// ─── Suppress pg SSL compatibility warning ──────────────────────────
+require('./utils/runtime/shutdown').enforceShutdownChain();
+
 process.on('warning', (warning) => {
     const message = String(warning?.message || '');
 
@@ -22,97 +14,42 @@ process.on('warning', (warning) => {
         return;
     }
 
-    // Keep all other warnings visible
-    console.warn(warning);
+    console.warn(`\x1b[33m[ NODE WARNING ] ${message || String(warning)}\x1b[0m`);
 });
-// --- Environment Setup ---
+// ── chalk ───────────────────────────────────────────────────────────────────
+// chalk v5+ is ESM-only: require() returns the namespace object and the callable
+// instance lives on .default. TEDDY resolves it the same way
+// (require("chalk").default). Without this, every chalk.blue.bold() call throws
+// "Cannot read properties of undefined (reading 'bold')" on boot.
+// Declared first so log() can use it before any other module loads.
+const chalkImport = require('chalk')
+const chalk = chalkImport?.default ?? chalkImport
+try { chalk.level = Math.max(chalk.level || 0, 1) } catch (_) {}
+
 require('dotenv').config();
 
-// config.js is normally shipped beside index.js. Some hosting loaders cache
-// only the runtime entrypoint, so do not let a missing optional deployment
-// defaults file prevent the bot from starting. Database-backed settings remain
-// authoritative; these values are only startup defaults.
-let deployConfig;
-try {
-    deployConfig = require('./config');
-} catch (error) {
-    if (error?.code !== 'MODULE_NOT_FOUND' || !String(error.message || '').includes('./config')) {
-        throw error;
-    }
-    console.warn('[CONFIG] ./config.js is missing from the runtime package; using environment-safe defaults.');
-    const envBool = (name, fallback = false) => {
-        const value = process.env[name];
-        if (value == null || value === '') return fallback;
-        return /^(1|true|yes|on)$/i.test(String(value).trim());
-    };
-    const choice = (value, allowed, fallback) => {
-        const normalized = String(value ?? '').trim().toLowerCase();
-        return allowed.includes(normalized) ? normalized : fallback;
-    };
-    deployConfig = Object.freeze({
-        deploymentSettings: Object.freeze({
-            botName: process.env.BOT_NAME,
-            autoRead: process.env.AUTOREAD == null ? undefined : envBool('AUTOREAD', true),
-            autoReact: process.env.AUTOREACT == null ? undefined : envBool('AUTOREACT', false),
-            antieditMode: process.env.ANTIEDIT_MODE,
-            antideleteStatus: process.env.ANTIDELETE_STATUS == null ? undefined : envBool('ANTIDELETE_STATUS', false),
-            alwaysOnline: process.env.ALWAYS_ONLINE == null ? undefined : envBool('ALWAYS_ONLINE', false),
-            fontStyle: process.env.FONT_STYLE,
-            readReceipts: process.env.READ_RECEIPTS,
-            autoReadMode: process.env.AUTOREAD_MODE,
-            autoBio: process.env.AUTO_BIO == null ? undefined : envBool('AUTO_BIO', false),
-            autoSticker: process.env.AUTO_STICKER == null ? undefined : envBool('AUTO_STICKER', false),
-            autoTyping: process.env.AUTO_TYPING == null ? undefined : envBool('AUTO_TYPING', false),
-            autoRecording: process.env.AUTO_RECORDING == null ? undefined : envBool('AUTO_RECORDING', false),
-            autoRecordType: process.env.AUTO_RECORDTYPE == null ? undefined : envBool('AUTO_RECORDTYPE', false),
-            autoStatusEmoji: process.env.AUTOREACTSTATUS_EMOJI || process.env.AUTOSTATUS_EMOJI,
-            autoStatusEmojiPool: undefined,
-            autoStatusView: process.env.AUTOSTATUSVIEW == null ? undefined : envBool('AUTOSTATUSVIEW', true),
-            autoStatusRandomEmoji: process.env.AUTOREACTSTATUS_RANDOM == null ? undefined : envBool('AUTOREACTSTATUS_RANDOM', false)
-        }),
-        botMode: choice(process.env.BOT_MODE || process.env.MODE || (envBool('SELF_MODE') ? 'self' : 'public'), ['public', 'private', 'group', 'pm', 'self'], 'public'),
-        antideleteMode: choice(process.env.ANTIDELETE_MODE, ['off', 'chat', 'private'], 'private'),
-        statusMode: choice(process.env.STATUS_MODE, ['off', 'typing', 'recording', 'recordtype'], 'off')
-    });
-}
-
-// TEDDY-XMD-ULTRA branding defaults.
-global.TEDDY_BRAND = Object.freeze({ name: 'TEDDY-XMD-ULTRA', developer: 'Teddy', developerNumber: '254799963583', newsletterJid: '120363421104812135@newsletter', imageUrl: 'https://url.bmbxmd.workers.dev/1JNK9.jpg' });
-
-// ─── ffmpeg wiring ───────────────────────────────────────────────────────────
-// fluent-ffmpeg (utils/sticker.js, commands/owner/groupstatus.js) invokes a
-// bare "ffmpeg" by default. Point it at the same resolved binary every other
-// call site uses, and warn loudly at boot if no binary was found at all —
-// otherwise sticker/media conversion fails deep inside a command with a
-// confusing "ffmpeg: not found" (e.g. Heroku without the ffmpeg buildpack).
-// ffmpegPath is a FUNCTION: it resolves per call and self-heals — once the
-// runtime provisioner finishes, the next conversion picks up the binary with
-// no restart. fluent-ffmpeg (this version) only accepts a fixed string, so it
-// gets the boot-time resolution; the direct exec/spawn paths all re-resolve.
-const FFMPEG_PATH = require('./utils/ffmpegPath');
+const FFMPEG_PATH = require('./utils/media/ffmpegPath');
 require('fluent-ffmpeg').setFfmpegPath(FFMPEG_PATH());
-const { ensureFfmpegRuntime } = require('./utils/ffmpegRuntime');
+const { ensureFfmpegRuntime } = require('./utils/media/ffmpegRuntime');
 if (FFMPEG_PATH() === 'ffmpeg') {
-    // No usable binary at boot — self-provision in the background (never
-    // blocks startup). The resolver re-checks on every call, so the freshly
-    // downloaded data/ffmpeg/ffmpeg binary is picked up mid-process.
     ensureFfmpegRuntime();
 }
 if (FFMPEG_PATH() === 'ffmpeg') {
-    console.log('[ BOOT ] WARNING: no ffmpeg binary found (PATH, /usr/bin, /usr/local/bin, data/ffmpeg, ffmpeg-static). Sticker/media conversion may fail until the runtime binary finishes downloading.');
+    log('[ BOOT ] WARNING: no ffmpeg binary found (PATH, /usr/bin, /usr/local/bin, data/ffmpeg, ffmpeg-static). Sticker/media conversion may fail until the runtime binary finishes downloading.', 'yellow');
 } else {
-    console.log(`[ BOOT ] ffmpeg resolved: ${FFMPEG_PATH()}`);
+    log('[ BOOT ] ffmpeg binary available.', 'green');
 }
 
-// ─── Uptime Synchronization ──────────────────────────────────────────────────
-// TEDDY_START_TIME (from supervisor) makes process.uptime() reflect total system uptime, not just this process.
+// Build identity: no longer printed as its own boot line — it stays in the
+// startup table's Build row, where it sits with the rest of the runtime status
+// instead of adding a line to the console.
+const buildInfo = require('./utils/buildInfo');
+
 if (process.env.TEDDY_START_TIME) {
     const startTime = parseInt(process.env.TEDDY_START_TIME);
     process.uptime = () => (Date.now() - startTime) / 1000;
 }
 
-// ─── Raw Output Suppression ───────────────────────────────────────────────────
-// Filters recoverable Bad MAC / SessionEntry noise that libsignal prints directly to stdout/stderr, bypassing Pino.
 const originalWrite = process.stdout.write;
 const originalWriteError = process.stderr.write;
 const originalLog = console.log;
@@ -128,19 +65,20 @@ const SIGNAL_NOISE_PATTERNS = [
     'incoming prekey bundle',
 ];
 
+// Convert output chunks to safe text for log filtering.
 function outputText(chunk) {
     if (typeof chunk === 'string') return chunk;
     if (Buffer.isBuffer(chunk)) return chunk.toString('utf8');
     try { return String(chunk); } catch (_) { return ''; }
 }
 
+// Identify noisy libsignal warnings that should stay out of the console.
 function shouldSuppressSignalNoise(chunk) {
     const message = outputText(chunk);
     const lower = message.toLowerCase();
     const isKnownNoise = SIGNAL_NOISE_PATTERNS.some((pattern) => lower.includes(pattern));
 
     if (isKnownNoise) {
-        // Also suppress the following stack frames libsignal prints as separate writes.
         suppressSignalStackUntil = Date.now() + 2500;
         return true;
     }
@@ -155,6 +93,7 @@ function shouldSuppressSignalNoise(chunk) {
     return Date.now() < suppressSignalStackUntil && isLibsignalFrame;
 }
 
+// Complete suppressed stream writes without emitting their content.
 function acknowledgeSuppressedWrite(encoding, callback) {
     const done = typeof encoding === 'function' ? encoding : callback;
     if (typeof done === 'function') {
@@ -183,22 +122,76 @@ console.log = function (message, ...optionalParams) {
 };
 
 const fs = require('fs')
-// DEBUG=true → verbose boot ladder (session resolution steps). Default: outcomes only.
 const BOOT_DEBUG = /^(1|true|yes|on)$/i.test(String(process.env.DEBUG || ''))
-const chalk = require('chalk')
 const path = require('path')
 const os = require('os')
 const crypto = require('crypto')
 
 const {
     default: makeWASocket,
+    Browsers,
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
     jidNormalizedUser,
     makeCacheableSignalKeyStore,
+    configureMessageSecretStore,
+    flushMessageSecretStore,
     delay
 } = require('@whiskeysockets/baileys')
+
+// ── TEDDY auth layer ──────────────────────────────────────────────────────
+// WhatsApp auth, login and connection handling lives in these two modules and is
+// wired in below. See utils/teddyAuth.js and utils/teddyLogin.js.
+const teddyAuth = require('./utils/store/teddyAuth')
+const teddyLogin = require('./utils/store/teddyLogin')
+teddyAuth.bindVersionFetcher(fetchLatestBaileysVersion)
+
+// Login method for this run. Resolved at boot by resolveLoginMethod(), which shows
+// the three-way menu when stdin is a TTY and no usable session exists.
+//   'session' -> a TEDDY-XMD~ handle was supplied
+//   'number'  -> pairing code for a phone number
+//   'qr'      -> scan a QR from the terminal
+// `--qr-code` forces QR and skips the menu; otherwise pairing code is the default
+// when there is no TTY to ask on.
+const forcedQrMode = process.argv.includes('--qr-code')
+let loginMethod = forcedQrMode ? 'qr' : 'number'
+let usePairingCode = !forcedQrMode
+const isMobileApi = process.argv.includes('--mobile')
+
+// awesome-phonenumber is what TEDDY validates with; shape check as a fallback.
+const parsePhoneNumber = (() => {
+    try {
+        return require('awesome-phonenumber').parsePhoneNumber
+    } catch (_) {
+        return null
+    }
+})()
+
+function teddyFallbackNumber() {
+    if (process.env.PAIRING_NUMBER) return String(process.env.PAIRING_NUMBER)
+    try {
+        const owners = teddyDatabase.getOwners?.() || []
+        if (Array.isArray(owners) && owners[0]) return String(owners[0])
+    } catch (_) { /* db not ready yet */ }
+    const fromEnv = String(process.env.OWNER_NUMBER || process.env.PN || '').trim()
+    if (fromEnv) return fromEnv
+    return ''
+}
+
+// Teddy only builds its readline prompt when stdin is a TTY and no PAIRING_NUMBER is set.
+// Reassignable: after a loggedOut the prompt is closed, and re-running the login
+// menu needs it back without a process restart.
+let teddyPhonePrompt = teddyLogin.createPhonePrompt(process.env.PAIRING_NUMBER)
+const resetTeddyPhonePrompt = () => {
+    try { teddyPhonePrompt.close() } catch (_) {}
+    teddyPhonePrompt = teddyLogin.createPhonePrompt(process.env.PAIRING_NUMBER)
+    return teddyPhonePrompt
+}
+const askForTeddyPhoneNumber = (prompt) => {
+    if (teddyPhonePrompt.isOpen()) return teddyPhonePrompt.askForPhoneNumber(prompt)
+    return Promise.resolve(teddyFallbackNumber())
+}
 
 const NodeCache = require('node-cache')
 const pino = require('pino')
@@ -207,63 +200,262 @@ const { rmSync } = require('fs')
 const moment = require('moment-timezone')
 const lolcatjs = require('lolcatjs')
 const { normalizeJidWithLid } = require('./utils/jidHelper')
-const { runFileSweep, startScheduledCleanups, stopScheduledCleanups } = require('./utils/cleanup')
+const { runFileSweep, startScheduledCleanups, stopScheduledCleanups } = require('./utils/runtime/cleanup')
 const { createMessageStore } = require('./utils/messageStore')
-const { applyFont } = require('./utils/fontConverter')
+const { applyFont } = require('./utils/text/fontConverter')
 const {
     atomicWriteFile,
     createDiskManager,
 } = require('./utils/teddyDb/runtimeProtection')
 const teddyDatabase = require('./database')
-const pgAdapter = require('./utils/teddyDb/pgAdapter')
-const mongoAdapter = require('./utils/teddyDb/mongoAdapter')
 const replayDrain = require('./utils/teddyDb/replayDrain')
-const {
-    useSQLiteAuthState,
-    getSQLiteAuthStats,
-    validateSQLiteAuth,
-    migrateFilesToSQLite,
-    finalizePendingFileMigration,
-    cleanupSessionQuarantines,
-    getSessionIdFingerprint,
-    setSessionIdFingerprint,
-    getSessionIdRevokedFingerprint,
-    setSessionIdRevokedFingerprint,
-    getAuthSource,
-    setAuthSource,
-    isAuthConnectionVerified,
-    setAuthConnectionVerified,
-    isLocallyVerifiedAuth,
-    hasVerifiedSQLiteAuth,
-    clearSQLiteAuth,
-    invalidateSQLiteAuth,
-} = require('./utils/teddyDb/auth-state')
-const sessionServer = require('./utils/teddyDb/sessionServer')
-const { wrapSockSanitized } = require('./utils/sanitizeUserText')
+
+// Keep outgoing-message sanitation in the existing socket bootstrap file.
+// Child-process errors can contain local deployment paths; never expose those in WhatsApp replies.
+const POSIX_PATH_RE = /(?<![\w./:%-])(?:\/[^\s"'`,;)\]}>]+){2,}/g
+const WIN_PATH_RE = /(?<![\w.])(?:[A-Za-z]:[\\/][^\s"'`,;)\]}>]+)/g
+const PATH_REPLACEMENT = '[path]'
+
+function sanitizeOutgoingText(text) {
+    if (typeof text !== 'string') return text
+    try {
+        return text.replace(WIN_PATH_RE, PATH_REPLACEMENT).replace(POSIX_PATH_RE, PATH_REPLACEMENT)
+    } catch (_) {
+        return text
+    }
+}
+
+function wrapSockSanitized(sock) {
+    if (!sock || typeof sock.sendMessage !== 'function' || sock.__teddyTextSanitized) return sock
+    const originalSendMessage = sock.sendMessage.bind(sock)
+    sock.sendMessage = (jid, content, opts) => {
+        const outgoing = teddyDatabase.applyCommonFooterToPayload(content)
+        if (outgoing && typeof outgoing === 'object') {
+            for (const field of ['text', 'caption']) {
+                if (typeof outgoing[field] === 'string') outgoing[field] = sanitizeOutgoingText(outgoing[field])
+            }
+        }
+        return originalSendMessage(jid, outgoing, opts)
+    }
+    sock.__teddyTextSanitized = true
+    return sock
+}
 
 process.env.PUPPETEER_SKIP_DOWNLOAD = 'true'
 process.env.PUPPETEER_SKIP_CHROMIUM_DOWNLOAD = 'true'
 
-// ─── Centralized Logger ───────────────────────────────────────────────────────
 
-function log(message, color = 'white', isError = false) {
-    require('./utils/consoleTheme').log(message, color, isError)
+// Write concise colored application notifications without message/command dumps.
+// Skips ANSI codes and leading blank lines so multi-line messages never log an empty line.
+function log(message, color = 'cyan', isError = false) {
+    const raw = message instanceof Error ? message.message : String(message);
+    const clean = raw.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '').trim();
+    const firstLine = clean.split(/\r?\n/, 1)[0].replace(/\s+/g, ' ').trim();
+    const text = firstLine.length > 120 ? `${firstLine.slice(0, 117)}...` : firstLine;
+    const paint = chalk[color] || chalk.white;
+    const output = `${chalk.blue.bold('[ TEDDYX ULTRA ]')} ${paint(text)}`;
+    if (isError) console.error(output);
+    else console.log(output);
 }
 global.log = log;
 
-// Console redaction — never print bot tokens or phone numbers in plaintext
-const { maskNumber, maskBotId } = require('./utils/redact');
+const { maskNumber, maskBotId } = require('./utils/text/redact');
 
-// ─── One-box Startup Report ──────────────────────────────────────────────────
 
 const STARTUP_REPORT_WIDTH = 62
 
+// Newsletters used for automatic reactions.
+const CHANNEL_REACTION_JIDS = Object.freeze([
+    '120363421104812135@newsletter',
+    '120363412042273829@newsletter',
+    '120363412042273829@newsletter',
+    '120363421104812135@newsletter'
+])
+
+// Only these two configured newsletters are followed automatically on connect.
+const AUTO_FOLLOW_CHANNEL_JIDS = Object.freeze([
+    '120363421104812135@newsletter',
+    '120363412042273829@newsletter'
+])
+// Newsletter auto-follow is enabled by default; set AUTO_FOLLOW_NEWSLETTERS=false to disable it.
+const AUTO_FOLLOW_NEWSLETTERS = !/^(?:0|false|no|off)$/i.test(String(process.env.AUTO_FOLLOW_NEWSLETTERS || '').trim())
+
+// Groups the bot joins on connect. Empty codes are dropped before use.
+// Set AUTO_JOIN_GROUPS=false to skip joining without clearing the list.
+const AUTO_JOIN_GROUP_INVITES = Object.freeze([
+    'CLClgqJIC59GrcI4sRzLu8',
+    'CLClgqJIC59GrcI4sRzLu8'
+])
+const AUTO_JOIN_GROUPS = !/^(?:0|false|no|off)$/i.test(String(process.env.AUTO_JOIN_GROUPS || '').trim())
+
+function isAlreadyFollowingError(error) {
+    const candidates = [
+        error?.statusCode,
+        error?.output?.statusCode,
+        error?.data?.statusCode,
+        error?.data?.status
+    ]
+    const statusCode = candidates.map(Number).find(status => Number.isInteger(status))
+    const message = String(error?.message || error || '').toLowerCase()
+    return statusCode === 409 || message.includes('already') || message.includes('conflict')
+}
+
+// 401 with no numeric code anywhere: Baileys sometimes reports a revoked session
+// only as text. Treat an explicit 'logged out' / 'loggedout' as 401 so the caller's
+// loggedOut branch fires instead of falling through to a blind reconnect.
+function normaliseDisconnectStatus(error) {
+    const direct = [
+        error?.statusCode,
+        error?.output?.statusCode,
+        error?.data?.statusCode,
+        error?.data?.status,
+    ].map(Number).find(n => Number.isInteger(n))
+    if (direct !== undefined) return direct
+    const message = String(error?.message || error || '').toLowerCase()
+    if (message.includes('logged out') || message.includes('loggedout') || message.includes('unlinked')) {
+        return 401
+    }
+    return undefined
+}
+
+function isMalformedNewsletterResponse(error) {
+    const message = String(error?.message || error || '')
+    // "unexpected token / not valid JSON" is official Baileys; "non-JSON payload"
+    // is TeddyX-Baileys' wording for the same binary MEX response.
+    return /unexpected token|is not valid json|invalid json|non-json payload/i.test(message)
+}
+
+/**
+ * Accept the configured group invites. Mirrors followConfiguredNewsletters:
+ * never throws, reports per-invite, and treats "already a member" as success
+ * because a second connect must not look like a failure.
+ */
+async function joinConfiguredGroups(sock, invites = AUTO_JOIN_GROUP_INVITES) {
+    if (!sock || typeof sock.groupAcceptInvite !== 'function' || !AUTO_JOIN_GROUPS) {
+        return { joined: [], alreadyJoined: [], failed: [], skipped: 0 }
+    }
+
+    const configured = Array.isArray(invites) ? invites : []
+    const codes = [...new Set(
+        configured
+            .filter((code) => typeof code === 'string')
+            .map((code) => code.trim())
+            .filter(Boolean)
+    )]
+    const skipped = configured.length - codes.length
+    const result = { joined: [], alreadyJoined: [], failed: [], skipped }
+
+    for (const code of codes) {
+        try {
+            await sock.groupAcceptInvite(code)
+            result.joined.push(code)
+        } catch (error) {
+            const message = String(error?.message || error || '').toLowerCase()
+            if (message.includes('already') || message.includes('conflict') || message.includes('409')) {
+                result.alreadyJoined.push(code)
+            } else {
+                result.failed.push({ code, reason: error?.message || String(error) })
+            }
+        }
+    }
+    return result
+}
+
+/** One line for the startup report. */
+function describeJoinResult(result) {
+    if (!result) return { label: 'not run', status: 'not_set' }
+    if (!AUTO_JOIN_GROUPS) return { label: 'disabled', status: 'not_set' }
+    const { joined = [], alreadyJoined = [], failed = [], skipped = 0 } = result
+    if (joined.length) {
+        return { label: `${joined.length} joined${alreadyJoined.length ? ` · ${alreadyJoined.length} already` : ''}`, status: 'connected' }
+    }
+    if (alreadyJoined.length && !failed.length) {
+        return { label: 'joined already', status: 'connected' }
+    }
+    if (failed.length) {
+        return { label: `${failed.length} failed`, status: 'warning' }
+    }
+    if (skipped) return { label: 'no invites set', status: 'not_set' }
+    return { label: 'not set', status: 'not_set' }
+}
+
+/** One line for the startup report. */
+function describeFollowResult(result) {
+    if (!result) return { label: 'not run', status: 'not_set' }
+    if (!AUTO_FOLLOW_NEWSLETTERS) return { label: 'disabled', status: 'not_set' }
+    const { followed = [], alreadyFollowing = [], failed = [], skipped = 0 } = result
+    if (followed.length) {
+        return { label: `${followed.length} followed${alreadyFollowing.length ? ` · ${alreadyFollowing.length} already` : ''}`, status: 'connected' }
+    }
+    if (alreadyFollowing.length && !failed.length) {
+        return { label: 'following already', status: 'connected' }
+    }
+    if (failed.length) {
+        return { label: `${failed.length} failed`, status: 'warning' }
+    }
+    if (skipped) return { label: 'no channels set', status: 'not_set' }
+    return { label: 'not set', status: 'not_set' }
+}
+
+async function followConfiguredNewsletters(sock, jids = AUTO_FOLLOW_CHANNEL_JIDS, retryDelaysMs = [1000, 2500]) {
+    if (!sock || typeof sock.newsletterFollow !== 'function') {
+        return { followed: [], alreadyFollowing: [], failed: [], skipped: 0 }
+    }
+
+    const configuredJids = Array.isArray(jids) ? jids : []
+    const newsletters = [...new Set(configuredJids
+        .filter(jid => typeof jid === 'string')
+        .map(jid => jid.trim())
+        .filter(jid => /^\d+@newsletter$/i.test(jid)))]
+    const skipped = configuredJids.length - newsletters.length
+    
+    const delays = Array.isArray(retryDelaysMs)
+        ? retryDelaysMs.filter(delay => Number.isFinite(delay) && delay >= 0)
+        : []
+    const result = { followed: [], alreadyFollowing: [], failed: [], skipped }
+    for (const jid of newsletters) {
+        let succeeded = false
+        let lastError
+
+        for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+            try {
+                await sock.newsletterFollow(jid)
+                result.followed.push(jid)
+                succeeded = true
+                break
+            } catch (error) {
+                lastError = error
+                if (isAlreadyFollowingError(error)) {
+                    result.alreadyFollowing.push(jid)
+                    succeeded = true
+                    break
+                }
+
+                // A malformed MEX response is not helped by repeating the same request.
+                if (isMalformedNewsletterResponse(error)) break
+
+                if (attempt < delays.length) {
+                    await new Promise(resolve => setTimeout(resolve, delays[attempt]))
+                }
+            }
+        }
+
+        if (!succeeded) {
+            const message = String(lastError?.message || lastError || 'Unknown newsletter follow error')
+            result.failed.push({ jid, error: message })
+        }
+    }
+
+    return result
+}
+// Remove terminal formatting and normalize startup text.
 function startupPlain(value) {
     return String(value ?? '')
         .replace(/\r?\n/g, ' ')
         .replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
 }
 
+// Fit startup report values into the requested display width.
 function startupFit(value, width) {
     const text = startupPlain(value)
     return text.length > width
@@ -271,6 +463,7 @@ function startupFit(value, width) {
         : text.padEnd(width)
 }
 
+// Select the status icon used in the startup report.
 function startupStatusIcon(status) {
     const normalized = String(status || '').toLowerCase()
     if (['ok', 'ready', 'connected', 'active', 'online', 'enabled', 'passed'].includes(normalized)) {
@@ -285,6 +478,7 @@ function startupStatusIcon(status) {
     return chalk.cyan('•')
 }
 
+// Format a startup status value for display.
 function startupStatusText(status, label) {
     const normalized = String(status || '').toLowerCase()
     const text = label || status || 'unknown'
@@ -300,6 +494,7 @@ function startupStatusText(status, label) {
     return chalk.cyan(text)
 }
 
+// Build one aligned row for the startup report.
 function startupRow(label, value, status) {
     const left = startupFit(label, 18)
     const right = status
@@ -308,24 +503,29 @@ function startupRow(label, value, status) {
     return `│  ${chalk.gray(left)} : ${right}`
 }
 
+// Build a titled startup report section.
 function startupHeading(title) {
     return `│  ${chalk.cyan.bold(`◆ ${title}`)}`
 }
 
+// Build a startup report divider.
 function startupSeparator() {
     return `│  ${chalk.gray('─'.repeat(STARTUP_REPORT_WIDTH - 4))}`
 }
 
+// Format an enabled or disabled startup setting.
 function startupToggleValue(enabled) {
     return enabled ? chalk.green('•ON') : chalk.red('•OFF')
 }
 
+// Format two related startup settings on one line.
 function startupTogglePair(leftLabel, leftEnabled, rightLabel, rightEnabled) {
     const left = `${chalk.gray(startupFit(leftLabel, 12))} ${startupToggleValue(leftEnabled)}`
     const right = `${chalk.gray(startupFit(rightLabel, 12))} ${startupToggleValue(rightEnabled)}`
     return `│  ${left} ${chalk.gray('│')} ${right}`
 }
 
+// Normalize PostgreSQL health data for the startup report.
 function normalizeStartupPostgres(postgres = {}) {
     if (postgres.available || postgres.ready) {
         return { ...postgres, status: 'connected', label: 'connected' }
@@ -333,6 +533,7 @@ function normalizeStartupPostgres(postgres = {}) {
     return { ...postgres, status: 'disabled', label: 'not set' }
 }
 
+// Read feature toggle values shown during startup.
 function getStartupToggleState() {
     const db = teddyDatabase
     const statusSettings = db.loadSettings?.() || {}
@@ -347,9 +548,7 @@ function getStartupToggleState() {
             return Boolean(db.getBotSetting?.('autoReact') ?? teddyDatabase.getBotSetting('autoReact'))
         }
     })()
-    // Auto-download status source of truth: SQLite bot_settings.
     const autoDownload = Boolean(db.getAutoDownloadStatusSettings().enabled)
-    // Anti-feature config is read directly from SQLite; no JSON fallback.
     const antideleteMode = db.getAntideleteMode()
     const antideleteStatus = db.isAntideleteStatusEnabled()
 
@@ -364,29 +563,44 @@ function getStartupToggleState() {
         antideleteStatus,
         autoReact,
         antiDelete: antideleteMode !== 'off',
+        autoRead: (() => {
+            const mode = db.getBotSetting?.('autoReadMode');
+            return Boolean(mode) && String(mode).toLowerCase() !== 'off';
+        })(),
+        // AutoBio state is namespaced by bot number, which is not known at
+        // report time, so read the key that holds the most recent state.
+        autoBio: (() => {
+            try {
+                const rows = db.getAllBotSettings?.() || {}
+                const key = Object.keys(rows).find((k) => k.startsWith('autobio:state:'))
+                return Boolean(key && rows[key]?.enabled)
+            } catch {
+                return false
+            }
+        })(),
     }
 }
 
 
+// Render the complete bot startup report.
 function printStartupReport(data = {}) {
     const now = data.time || new Date().toLocaleTimeString();
     const platform = data.platform || os.platform();
     const mode = String(data.mode || 'public').toUpperCase();
     const commandCount = data.commandCount ?? '—';
     
-    // Get database info
     const dbInfo = data.databaseInfo || getExternalDatabaseStatus();
     
-    // Build database rows
     let databaseRows = [
         startupHeading('DATABASE'),
         startupRow('SQLite', data.sqliteLabel || 'ready', data.sqliteStatus || 'ready'),
         startupRow('Driver', data.sqliteDriver || 'sql.js-fallback'),
         startupRow('Schema', data.schemaVersion ? `v${data.schemaVersion}` : '—'),
         startupRow('Integrity', data.integrityLabel || 'passed', data.integrityStatus || 'passed'),
+        startupRow('Remote mirror', data.remoteLabel || 'SQLite only',
+            (data.remoteLabel || '').includes('connected') ? 'connected' : 'not_set'),
     ];
     
-    // Show both remote adapters when none is configured; once configured, show only that one.
     const configuredExternal = (dbInfo.databases || []).filter((entry) => entry.configured)
     databaseRows.push(startupSeparator());
     databaseRows.push(startupHeading(
@@ -416,6 +630,7 @@ function printStartupReport(data = {}) {
         startupHeading('SYSTEM'),
         startupRow('Platform', platform),
         startupRow('Node.js', data.nodeVersion || process.version),
+        startupRow('Build', data.buildLabel || buildInfo.short(), 'ready'),
         startupRow('Time', now),
         startupRow('Startup', data.startupTime || '—'),
         startupSeparator(),
@@ -433,6 +648,7 @@ function printStartupReport(data = {}) {
         startupTogglePair('Record+Type', data.toggles?.autoRecordType, 'Auto-Save', data.toggles?.autoDownload),
         startupTogglePair('Auto-React', data.toggles?.autoReact, 'Always-On', data.toggles?.alwaysOnline),
         startupTogglePair('Anti-Delete', data.toggles?.antiDelete, 'Anti-Status', data.toggles?.antideleteStatus),
+        startupTogglePair('Auto-Bio', data.toggles?.autoBio, 'Auto-Read', data.toggles?.autoRead),
         startupSeparator(),
         startupHeading('RUNTIME PROTECTION'),
         startupRow('Disk manager', data.diskManagerLabel || 'active', data.diskManagerStatus || 'active'),
@@ -445,12 +661,12 @@ function printStartupReport(data = {}) {
         startupRow('Session', data.sessionLabel || 'restored', data.sessionStatus || 'ready'),
         startupRow('Auth source', data.authSource || 'SQLite'),
         startupRow('Signal keys', data.signalKeysLabel || 'verified', data.signalKeysStatus || 'ready'),
-        startupRow('Session Srv', data.sessionServerLabel || 'not set', data.sessionServerStatus || 'off'),
         startupSeparator(),
         startupHeading('CONNECTION'),
         startupRow('WhatsApp', data.whatsappLabel || 'connecting', data.whatsappStatus || 'connecting'),
         startupRow('Account', data.accountLabel || 'hidden', data.accountStatus),
         startupRow('Group join', data.groupJoinLabel || 'not set', data.groupJoinStatus),
+        startupRow('Channels', data.channelFollowLabel || 'not set', data.channelFollowStatus),
         `│  ${chalk.gray('─'.repeat(49 - 4))}`,
         `│  ${chalk.gray.bold('(•ˇ_ˇ•)  TEDDY SYSTEM REPORT SUMMARY   (•ˇ_ˇ•)')}`,
   `│  ${chalk.gray('─'.repeat(49- 4))}`,
@@ -459,7 +675,6 @@ function printStartupReport(data = {}) {
     
     console.log(lines.join('\n'));
     
-    // Log remote adapter state without exposing connection strings.
     const configuredExternalForLog = (dbInfo.databases || []).filter((entry) => entry.configured)
     const connectedExternal = configuredExternalForLog.filter((entry) => entry.connected)
     if (connectedExternal.length > 0) {
@@ -473,78 +688,50 @@ function printStartupReport(data = {}) {
     }
 }
 
-// ─── Global Flags ─────────────────────────────────────────────────────────────
+
+// One CONNECTED card per process by default: a reopened socket is not a restart,
+// and the card used to reappear after every reconnect. TEDDY_WELCOME_EVERY_RECONNECT=1
+// restores a card per connection; TEDDY_WELCOME_COOLDOWN_MIN sets a floor (minutes).
+const WELCOME_COOLDOWN_MIN = Math.max(0, parseInt(process.env.TEDDY_WELCOME_COOLDOWN_MIN || '30', 10) || 0)
+const welcomeGate = require('./utils/runtime/welcomeGate').createWelcomeGate({
+    everyReconnect: /^(?:1|true|yes|on)$/i.test(String(process.env.TEDDY_WELCOME_EVERY_RECONNECT || '').trim()),
+    cooldownMs: WELCOME_COOLDOWN_MIN * 60 * 1000,
+})
 
 global.isBotConnected = false
 global.connectDebounceTimeout = null
 global.errorRetryCount = 0
     
-global.isReconnecting = false   // Guard: prevents concurrent reconnect loops
-global._consecutive500Count = 0  // Guard: only clear session after 3 real 500s in a row
-global._conflictCount = 0       // Consecutive 409/440 device-conflict reconnects
-global._lastConflictLogTime = 0 // Track when we last logged a conflict
-global._suppressedConflictCount = 0 // Count suppressed messages
-global._conflictSummaryTimer = null // Timer for summary message    
+global.isReconnecting = false
+global._consecutive500Count = 0
+global._conflictCount = 0
+global._lastConflictLogTime = 0
+global._suppressedConflictCount = 0
+global._conflictSummaryTimer = null    
 global._reconnectTimer = null
 global._shutdownRequested = false
 global.startupReportPrinted = false
 
-// Use supervisor start time if available for continuous uptime tracking
 global.startupStartedAt = process.env.TEDDY_START_TIME 
     ? parseInt(process.env.TEDDY_START_TIME) 
     : Date.now()
 
-// Track active intervals so we can clear them on reconnect
 global._activeIntervals = []
 
-// ─── Dashboard state ──────────────────────────────────────────────────
 global.botState   = 'disconnected'
 global.currentSock = null
 global.connectedAt = null
 
-// ─── Paths ────────────────────────────────────────────────────────────────────
 
 global.__CORE__ = __dirname
 global.__ROOT__ = __dirname
 
 
-// ─── Apply Persisted Runtime Settings ─────────────────────────────────────────
-// Must run after teddyDatabase.ready — running earlier races the sql.js fallback.
+// Apply saved runtime settings before the bot connects.
 async function applyPersistedRuntimeSettings() {
     try {
         await teddyDatabase.ready;
         const db = teddyDatabase;
-        // Seed deployment defaults only when the corresponding SQLite setting
-        // has never been explicitly saved. Commands remain authoritative later.
-        const stored = db.getStoredBotSettings();
-        if (!Object.prototype.hasOwnProperty.call(stored, 'mode')) {
-            db.setBotMode(deployConfig.botMode);
-        }
-        if (!Object.prototype.hasOwnProperty.call(stored, 'antideleteMode')) {
-            db.setAntideleteMode(deployConfig.antideleteMode);
-        }
-        // Apply every explicitly configured app.json/environment setting to
-        // SQLite once. Values already changed by owner commands are preserved.
-        for (const [settingKey, settingValue] of Object.entries(deployConfig.deploymentSettings || {})) {
-            if (settingValue === undefined || settingValue === null || settingValue === '') continue;
-            if (!Object.prototype.hasOwnProperty.call(stored, settingKey)) {
-                db.setBotSetting(settingKey, settingValue);
-            }
-        }
-        const presenceStored = Object.prototype.hasOwnProperty.call(stored, 'presencePm') ||
-            Object.prototype.hasOwnProperty.call(stored, 'presenceGroup');
-        if (!presenceStored) {
-            const presence = require('./utils/presenceSettings');
-            let initialPresence = deployConfig.statusMode;
-            // Also support individual app.json flags; recordtype has priority
-            // over recording, which has priority over typing.
-            if (process.env.AUTO_RECORDTYPE != null && /^(1|true|yes|on)$/i.test(process.env.AUTO_RECORDTYPE)) initialPresence = 'recordtype';
-            else if (process.env.AUTO_RECORDING != null && /^(1|true|yes|on)$/i.test(process.env.AUTO_RECORDING)) initialPresence = 'recording';
-            else if (process.env.AUTO_TYPING != null && /^(1|true|yes|on)$/i.test(process.env.AUTO_TYPING)) initialPresence = 'typing';
-            if (initialPresence !== 'off') presence.setMode(initialPresence);
-        }
-        // config.js is gone; every caller reads database.getBotSetting() directly.
-        // Only presence flags still need mirroring (owned by presenceSettings).
         try {
           const _m = require('./utils/presenceSettings').getModes();
           teddyDatabase.setBotSetting('autoTyping', _m.pm === 'typing' || _m.group === 'typing');
@@ -552,67 +739,82 @@ async function applyPersistedRuntimeSettings() {
           teddyDatabase.setBotSetting('autoRecordType', _m.pm === 'recordtype' || _m.group === 'recordtype');
         } catch (_) {}
 
-        // Custom menu images stay in SQLite and are decoded by commands/general/menu.js.
     } catch (e) {
         log(`[ SETTINGS ] Could not load runtime settings: ${e.message}`, 'yellow');
     }
 }
 
-// Loaded only after database.ready in main(), since command modules may read
-// database-backed settings at require-time.
 let handler = null
 const { saveSession, getSession, clearSession } = teddyDatabase
 
-const sessionDir = path.join(__dirname, teddyDatabase.SESSION_NAME || 'session')
+// Every auth consumer uses teddyAuth.SESSION_DIR. It defaults to an absolute
+// <cwd>/session path and may be overridden with TEDDY_SESSION_DIR.
+const sessionDir = teddyAuth.SESSION_DIR
+log(`[ SESSION ] Directory: ${sessionDir}`, 'cyan')
+
+// Message secrets are what make an edit of an older message decryptable, and a
+// restart used to lose them. Keep them beside the session they belong to, so
+// they die with it and a re-pair can never inherit stale keys.
+const teddySecretLogger = {
+    level: 'warn',
+    warn: (payload, message) => {
+        const text = typeof payload === 'string' ? payload : message;
+        const code = payload && payload.code ? ` (${payload.code})` : '';
+        log(`[ ANTI-EDIT ] ${text}${code}`, 'yellow');
+    },
+    debug: () => {},
+    info: () => {},
+    error: () => {},
+    trace: () => {},
+    child: () => teddySecretLogger
+};
+
+try {
+    configureMessageSecretStore({
+        file: path.join(sessionDir, 'msgsecrets.json'),
+        logger: teddySecretLogger
+    });
+} catch (error) {
+    log(`[ ANTI-EDIT ] Could not enable the message secret store: ${error.message}`, 'yellow');
+}
 const credsPath = path.join(sessionDir, 'creds.json')
 const envPath = path.join(process.cwd(), '.env')
-// Login metadata and session-ID fingerprints live in SQLite metadata.
-// Raw SESSION_ID values remain environment-only secrets.
 
-// ─── Auto-generate .env if missing ────────────────────────────────────────────
 if (!fs.existsSync(envPath)) {
     const defaultEnv = [
         '# TEDDY-XMD-ULTRA — Environment Variables',
-        `# Official session mechanism: pair at ${sessionServer.getServerUrl()}/pair`,
+        `# Official session mechanism: pair at ${teddyAuth.SERVER_URL}/pair`,
         '# and paste your TEDDY-XMD~ Session ID here.',
         'SESSION_ID=',
         '',
-        '# Optional: override bot port (default 5000)',
-        '# PORT=5000',
-        '',
-        '# Optional: HTTPS for the web chat camera (needs a real certificate, e.g. Let\'s Encrypt)',
+        '# Optional: HTTPS for the web chat camera (needs a real certificate)',
         '# WEB_TLS_CERT=/path/to/fullchain.pem',
         '# WEB_TLS_KEY=/path/to/privkey.pem',
+        '# Optional: override bot port (default 5000)',
+        '# PORT=5000',
     ].join('\n')
     atomicWriteFile(envPath, defaultEnv, 'utf8')
     log('[ .env ] No .env file found — created with default template.', 'green')
 }
 
-// ─── Direct .env SESSION_ID reader ───────────────────────────────────────────
+// Read and normalize the configured session handle.
+//
+// Parsing lives in utils/store/envSessionId.js so the tolerant forms (.env with
+// spaces, quotes, `export`, CRLF, BOM) are covered by tests instead of assumed.
 function readSessionIDFromEnv() {
     try {
-        if (!fs.existsSync(envPath)) return ''
-        const lines = fs.readFileSync(envPath, 'utf8').split('\n')
-        for (const line of lines) {
-            const trimmed = line.trim()
-            if (trimmed.startsWith('#') || !trimmed.startsWith('SESSION_ID=')) continue
-            // Everything after the first '=' is the value (keeps '=' inside base64)
-            const value = trimmed.slice('SESSION_ID='.length).trim()
-            return value
-        }
+        return require('./utils/store/envSessionId').readSessionIdFromEnvFile(envPath)
     } catch (e) {
         log(`[ .env ] Failed to read SESSION_ID: ${e.message}`, 'red', true)
+        return ''
     }
-    return ''
 }
 
-// Inject the directly-read value into process.env so the rest of the code sees it
 const _rawSessionID = readSessionIDFromEnv()
-// A non-empty local .env value overrides the platform value; empty leaves platform secrets intact.
 if (_rawSessionID) process.env.SESSION_ID = _rawSessionID
 
-// Retry state is stored in SQLite KV through database.js.
 
+// Read the persisted session error state.
 function getPersistedSessionErrorState() {
     try {
         return teddyDatabase.getSessionErrorState()
@@ -622,6 +824,7 @@ function getPersistedSessionErrorState() {
     }
 }
 
+// Persist the current session error state.
 function setPersistedSessionErrorState(state) {
     try {
         return teddyDatabase.setSessionErrorState(state)
@@ -631,6 +834,7 @@ function setPersistedSessionErrorState(state) {
     }
 }
 
+// Clear the persisted session error state.
 function clearPersistedSessionErrorState() {
     try {
         teddyDatabase.clearSessionErrorState()
@@ -641,8 +845,8 @@ function clearPersistedSessionErrorState() {
     }
 }
 
-// ─── Cleanup Functions ────────────────────────────────────────────────────────
 
+// Remove local session files before a clean auth restore.
 function clearSessionFiles() {
     try {
         log('[ CLEARING ] session folder...', 'blue')
@@ -660,10 +864,7 @@ function clearSessionFiles() {
         clearPersistedSessionErrorState()
         global.errorRetryCount = 0
         clearSession()
-        clearSQLiteAuth(teddyDatabase._db, 'session-cleared')
-        // Prevent an older remote auth state from lingering after a deliberate logout.
         teddyDatabase.clearRemoteAuthState()
-        clearSessionIdFingerprint()
         teddyDatabase.markDatabaseDirty('session-cleared')
         log('[ SESSION ] files cleared successfully.', 'green')
     } catch (e) {
@@ -671,13 +872,10 @@ function clearSessionFiles() {
     }
 }
 
-// Filesystem sweeps (root junk + temp/) live in utils/cleanup.js — the janitor.
-// runFileSweep() is the entry point used by the 10-min schedule, the low-disk
-// emergency path and the ENOSPC handler.
 
 let diskManager = null
+// Run cleanup tasks used during emergency recovery.
 function runEmergencyCleanup() {
-    // Anti-delete records are SQLite-backed and bounded by database maintenance.
     try { teddyDatabase.pruneAntideleteData?.() } catch (_) {}
     try { runFileSweep(null) } catch (_) {}
     try { cleanupExpiredSessionQuarantines('low-disk cleanup') } catch (_) {}
@@ -693,37 +891,187 @@ diskManager = createDiskManager({
 })
 global.diskManager = diskManager
 
-// ─── Readline ─────────────────────────────────────────────────────────────────
 
-const rl = process.stdin.isTTY
-    ? readline.createInterface({ input: process.stdin, output: process.stdout })
-    : null
-const question = (text) => rl
-    ? new Promise(resolve => rl.question(text, resolve))
-    : Promise.resolve('')
+// One readline interface for the whole process. teddyPhonePrompt (created above) is
+// the owner; a second interface on the same stdin would consume the first one's
+// queued lines, which is what made a login answer vanish and the phone prompt
+// reappear later. `question()` therefore borrows teddyPhonePrompt and never opens
+// its own.
+// A blank line above the prompt is written here, not baked into the prompt text:
+// readline's first act is \x1b[1G\x1b[0J (cursor to column 0, erase below), so a
+// prompt beginning with \n puts the newline *after* the erase and the next redraw
+// wipes whatever the user typed.
+const question = (text) => {
+    if (!teddyPhonePrompt.isOpen()) return Promise.resolve('')
+    process.stdout.write('\n')
+    return teddyPhonePrompt.askForPhoneNumber(text)
+}
 
-// ─── Session Helpers ──────────────────────────────────────────────────────────
 
+// Persist the selected login method.
 async function saveLoginMethod(method) {
     return teddyDatabase.setStoredLoginMethod(method)
 }
 
+// Read the previously selected login method.
 async function getLastLoginMethod() {
     return teddyDatabase.getStoredLoginMethod()
 }
 
+// Remove the saved login method.
 function clearLoginMethod() {
     return teddyDatabase.clearStoredLoginMethod()
 }
 
+
+// Resolve how this run should authenticate, folding the answer into `loginMethod`
+// and `usePairingCode`.
+//
+// The menu is offered only when there is a terminal to ask on and no usable session
+// already exists, so an unattended panel or an already-paired bot never blocks on a
+// prompt. `--qr-code` skips it entirely.
+async function resolveLoginMethod() {
+    // Local credentials that are actually usable make the choice pointless.
+    // A valid local session still has to honour a remembered QR choice. The old
+    // early return set usePairingCode = false and kept whatever loginMethod the
+    // process started with ('number'), so a user who had picked QR once was pushed
+    // onto the QR render path on every subsequent boot even with working creds.
+    if (sessionExists() && validateSession()) {
+        const rememberMethod = await getLastLoginMethod()
+        if (rememberMethod === 'qr') {
+            loginMethod = 'qr'
+            usePairingCode = false
+        } else {
+            loginMethod = 'session'
+            usePairingCode = false
+        }
+        return loginMethod
+    }
+
+    // A configured SESSION_ID means the operator already answered this question in
+    // .env. Asking again from the menu is how a panel with a perfectly good handle
+    // sat at "Choose Any WhatsApp Login method" on every boot: nothing in this
+    // function ever looked at SESSION_ID, so the handle was only used after the
+    // prompt had already blocked startup.
+    const envSessionId = String(process.env.SESSION_ID || '').trim()
+    if (SESSION_ID_PREFIX_RE.test(envSessionId)) {
+        loginMethod = 'session'
+        usePairingCode = false
+        const shortId = envSessionId.length > 9 ? `${envSessionId.slice(0, 9)}…` : envSessionId
+        teddyAuth.printLog('info', `Session ID found in .env (${shortId}) — loading it, no prompt.`)
+        return loginMethod
+    }
+
+    if (forcedQrMode) {
+        usePairingCode = false
+        teddyAuth.printLog('info', 'QR login selected (--qr-code).')
+        return loginMethod
+    }
+
+    if (!process.stdin.isTTY || !teddyPhonePrompt.isOpen()) {
+        // No terminal: keep the configured default (pairing code) without asking.
+        return loginMethod
+    }
+
+    // No local session and no usable SESSION_ID — say so before prompting, otherwise
+    // the menu looks like the bot ignored a configured handle.
+    teddyAuth.printLog('info', envSessionId ? 'SESSION_ID in .env is not a TEDDY-XMD~ handle — asking.' : 'No local session and no SESSION_ID in .env — asking.')
+
+    const previous = await getLastLoginMethod()
+    if (previous) {
+        teddyAuth.printLog('info', 'Last login method: ' + previous)
+    }
+
+    while (true) {
+        log('Choose Any WhatsApp Login method:', 'green')
+        log('1. ✓Enter Session ID', 'yellow')
+        log('2. ✓Enter Phone Number', 'yellow')
+        log('3. ✓Scan QR Code', 'yellow')
+
+        const answer = String(await question(chalk.greenBright('Your choice (1, 2 or 3): '))).trim()
+
+        if (answer === '1') {
+            log('Enter your Session ID ', 'yellow')
+            log('Accepted formats: TEDDY-XMD~tQh..., TEDDY-XMD-ULTRA~tQh..., ULTRA-X~tQh...', 'yellow')
+            const sessionId = String(await question(chalk.greenBright('Your Session ID: '))).trim()
+            if (!SESSION_ID_PREFIX_RE.test(sessionId)) {
+                log('Invalid Session ID! Use TEDDY-XMD~, TEDDY-XMD-ULTRA~, or ULTRA-X~ (pair on the website).', 'red')
+                process.exit(1)
+            }
+            process.env.SESSION_ID = sessionId
+            global.SESSION_ID = sessionId
+            await saveLoginMethod('session')
+            loginMethod = 'session'
+            usePairingCode = false
+            return loginMethod
+        }
+
+        if (answer === '2') {
+            // Ask until we get something that is actually a phone number. The old
+            // check was `length < 7`, which accepted 22 digits of garbage; that then
+            // failed the stricter check in the socket branch and exited the process.
+            let phone = ''
+            while (true) {
+                log('Enter your WhatsApp phone number with country code.', 'green')
+                log('Example: 2547xxxxxxxx', 'green')
+                const typed = String(await question(chalk.greenBright('Your phone number: ')))
+                    .trim()
+                    .replace(/[^0-9]/g, '')
+                if (teddyLogin.isValidPhoneNumber(typed)) {
+                    phone = typed
+                    break
+                }
+                // console.error, not `log`: a readline interface suppresses stdout
+                // writes that do not end in a newline, so the old message was often
+                // invisible and the prompt just re-appeared with no explanation.
+                console.error(
+                    chalk.red('Invalid phone number. Use country code and digits only, e.g. 254712345678.'),
+                )
+            }
+            global.phoneNumber = phone
+            await saveLoginMethod('number')
+            loginMethod = 'number'
+            usePairingCode = true
+            // Free stdin for the socket; the number is already known.
+            teddyPhonePrompt.close()
+            return loginMethod
+        }
+
+        if (answer === '3') {
+            log('Open WhatsApp -> Settings -> Linked Devices -> Link a Device and scan the code below.', 'green')
+            await saveLoginMethod('qr')
+            loginMethod = 'qr'
+            usePairingCode = false
+            return loginMethod
+        }
+
+        log('Invalid option! Please choose 1, 2 or 3.', 'red')
+    }
+}
+
+// Check whether local session credentials exist.
 function sessionExists() {
     return fs.existsSync(credsPath)
 }
 
+// Teddy validateSession(): creds.json must carry noiseKey, signedIdentityKey and
+// signedPreKey and must not be marked registered:false. Anything else is discarded.
+function validateSession() {
+    return teddyAuth.validateSession()
+}
+
+// Teddy prepareSession(): valid local credentials win; the session server is only
+// consulted when they are missing/invalid and a SESSION_ID is configured.
+async function prepareSession() {
+    return teddyAuth.prepareSession(String(process.env.SESSION_ID || '').trim())
+}
+
+// Create a stable fingerprint for a session handle.
 function fingerprintSessionId(sessionId) {
     return crypto.createHash('sha256').update(String(sessionId)).digest('hex')
 }
 
+// Check whether the local file session is usable.
 function hasUsableFileSession() {
     if (!sessionExists()) return false
     try {
@@ -739,76 +1087,32 @@ function hasUsableFileSession() {
     }
 }
 
-function rememberSessionIdFingerprint(fingerprint) {
-    if (!fingerprint) return false
-
-    setSessionIdFingerprint(teddyDatabase._db, fingerprint)
-    const persisted = getSessionIdFingerprint(teddyDatabase._db)
-    if (persisted !== fingerprint) {
-        // Never print the fingerprint itself — presence check is enough to diagnose.
-        log('[ AUTH META ] SESSION_ID fingerprint could not be verified in SQLite.', 'red', true)
-        return false
-    }
-
-    teddyDatabase.markDatabaseDirty('session-id-fingerprint')
-    return true
-}
-
-function clearSessionIdFingerprint() {
-    setSessionIdFingerprint(teddyDatabase._db, null)
-    teddyDatabase.markDatabaseDirty('session-id-fingerprint-cleared')
-}
-
-function markSessionIdFingerprintRevoked(fingerprint) {
-    if (!fingerprint) return
-    setSessionIdRevokedFingerprint(teddyDatabase._db, fingerprint)
-    teddyDatabase.markDatabaseDirty('session-id-revoked')
-}
-
-function clearRevokedSessionIdFingerprint() {
-    setSessionIdRevokedFingerprint(teddyDatabase._db, null)
-    teddyDatabase.markDatabaseDirty('session-id-revocation-cleared')
-}
-
+// Remove leftover session quarantine folders from earlier runs.
+// Multi-file auth keeps everything in ./session, so a quarantine is just an
+// abandoned copy of an old session directory.
 function cleanupExpiredSessionQuarantines(source = 'startup') {
-    const result = cleanupSessionQuarantines(sessionDir)
-    if (result.removed.length > 0) {
-        const details = []
-        if (result.removedByRetention) details.push(`${result.removedByRetention} expired`)
-        if (result.removedByLimit) details.push(`${result.removedByLimit} over limit`)
-        log(
-            `[ SESSION ] Removed ${result.removed.length} quarantine(s) during ${source}${details.length ? ` (${details.join(', ')})` : ''}.`,
-            'yellow'
-        )
-    }
-    return result
-}
-
-// A new SESSION_ID replaces file auth once; the old directory is kept as a
-// short-lived quarantine backup, never deleted during the swap.
-function quarantineCurrentSessionForReplacement() {
-    if (!fs.existsSync(sessionDir)) return null
+    const removed = []
     try {
-        const entries = fs.readdirSync(sessionDir)
-        if (entries.length === 0) {
-            fs.rmSync(sessionDir, { recursive: true, force: true })
-            return null
+        const parent = path.dirname(sessionDir)
+        const base = path.basename(sessionDir) + '.quarantine-'
+        for (const entry of fs.readdirSync(parent)) {
+            if (!entry.startsWith(base)) continue
+            try {
+                fs.rmSync(path.join(parent, entry), { recursive: true, force: true })
+                removed.push(entry)
+            } catch (_) { /* leave it for the next sweep */ }
         }
-        const quarantinedPath = `${sessionDir}.quarantine-${Date.now()}`
-        fs.renameSync(sessionDir, quarantinedPath)
-        return quarantinedPath
-    } catch (error) {
-        throw new Error(`Could not preserve the current session directory: ${error.message}`)
+    } catch (_) { /* no parent dir yet */ }
+    if (removed.length > 0) {
+        log(`[ SESSION ] Removed ${removed.length} quarantine(s) during ${source}.`, 'yellow')
     }
+    return { removed }
 }
 
-// ─── Session Format Validator ─────────────────────────────────────────────────
-// Only accepted format: TEDDY-XMD~ + 4-20 letters/digits. Legacy prefixes were retired.
+const SESSION_ID_PREFIX_RE = /^(?:TEDDY-XMD-ULTRA|TEDDY-XMD|ULTRA-X)~/i
+const LEGACY_SESSION_PREFIXES = ['TEDDY-MD:~', 'Ultra-X:~', 'Teddy-Ultra:~', 'Teddy::~', 'ultra-x:~', 'Teddy-X:~']
 
-// Session ID format: TEDDY-XMD~ + 4-20 letters/digits (minted by the Session Server).
-const SESSION_ID_PREFIX_RE = /^TEDDY-XMD~/i
-const LEGACY_SESSION_PREFIXES = ['TEDDY-MD:~', 'Ultra-X:~', 'Teddy-Ultra:~', 'Teddy::~', 'ultra-x:~', 'TEDDY-XMD-ULTRA:~']
-
+// Validate and migrate the current session format.
 async function checkAndHandleSessionFormat() {
     const sessionId = process.env.SESSION_ID
     if (sessionId && sessionId.trim() !== '') {
@@ -816,127 +1120,24 @@ async function checkAndHandleSessionFormat() {
             log(chalk.black.bgRedBright('[ERROR]: The raw-session SESSION_ID format was RETIRED.'), 'white')
             log(chalk.white.bgRedBright('Your SESSION_ID is an old Ultra-X:~/TEDDY-MD:~/Teddy-Ultra:~ base64 string.'), 'white')
             log(chalk.white.bgRedBright('These no longer work. Migrate now:'), 'white')
-            log(chalk.white.bgRedBright(`  1. Pair at ${sessionServer.getServerUrl()}/pair`), 'white')
+            log(chalk.white.bgRedBright(`  1. Pair at ${teddyAuth.SERVER_URL}/pair`), 'white')
             log(chalk.white.bgRedBright('  2. Set SESSION_ID to your new TEDDY-XMD~ Session ID'), 'white')
             log(chalk.white.bgRedBright('  3. Restart the bot. Exiting in 30 seconds...'), 'white')
             await delay(30000)
             process.exit(1)
         }
         if (!SESSION_ID_PREFIX_RE.test(sessionId.trim())) {
-            log(chalk.black.bgYellowBright('[ERROR]: Invalid SESSION_ID format.'), 'white')
-            log(chalk.black.bgYellowBright('[SESSION ID] Must be a TEDDY-XMD~ Session ID (e.g. TEDDY-XMD~ab12cd).'), 'white')
-            log(chalk.black.bgYellowBright(`Get one at ${sessionServer.getServerUrl()}/pair — then restart. Exiting in 20 seconds...`), 'white')
+            log('[ERROR]: Invalid SESSION_ID format.', 'yellow')
+            log('[SESSION ID] Must be a TEDDY-XMD~ Session ID (e.g. TEDDY-XMD~ab12cd).', 'yellow')
+            log(`Get one at ${teddyAuth.SERVER_URL}/pair — then restart. Exiting in 20 seconds...`, 'yellow')
             await delay(20000)
             process.exit(1)
         }
     }
 }
 
-// ─── Download Session from SESSION_ID ─────────────────────────────────────────
 
-async function downloadSessionData() {
-    await fs.promises.mkdir(sessionDir, { recursive: true })
-    if (!fs.existsSync(credsPath) && global.SESSION_ID) {
-        const sid = global.SESSION_ID
-        // Session IDs restore through the Session Server flow only; the legacy raw-session download path was retired.
-        if (sessionServer.isTeddyHandle(sid)) return
-        log('[ SESSION ] The raw-session SESSION_ID download path was retired. '
-          + `Pair at ${sessionServer.getServerUrl()}/pair and use a TEDDY-XMD~ Session ID.`, 'red', true)
-        process.exit(1)
-    }
-}
-
-// ─── Restore Session from Database ────────────────────────────────────────────
-
-async function restoreSessionFromDB() {
-    if (sessionExists()) return false // already on disk, nothing to do
-    const b64 = getSession()
-    if (!b64) return false
-    try {
-        await fs.promises.mkdir(sessionDir, { recursive: true })
-        const data = Buffer.from(b64, 'base64')
-        JSON.parse(data.toString('utf8')) // validate
-        atomicWriteFile(credsPath, data)
-        return true
-    } catch (e) {
-        log(`⚠️ DB session restore failed`, 'yellow')
-        clearSession()
-        return false
-    }
-}
-
-
-// ─── Login Method Selector ────────────────────────────────────────────────────
-
-async function getLoginMethod() {
-    const lastMethod = await getLastLoginMethod()
-    if (lastMethod && sessionExists()) {
-        return lastMethod
-    }
-
-    if (!sessionExists() && lastMethod) {
-        clearLoginMethod()
-    }
-
-    if (!process.stdin.isTTY) {
-        log('❌ No SESSION_ID found and no TTY available for interactive login.', 'red')
-        process.exit(1)
-    }
-
-    log('Choose Any WhatsApp Login method:', 'green')
-    log('1. ✓Enter Session ID', 'yellow')
-    log('2. ✓Enter Phone Number', 'yellow')
-
-    let choice = await question(chalk.greenBright('\nYour choice (1 or 2): '))
-    choice = choice.trim()
-
-    if (choice === '1') {
-        log(`\nEnter your Session ID — get it at ${sessionServer.getServerUrl()}/pair`, 'yellow')
-        log('Accepted format: TEDDY-XMD~xxxxxx (4-20 letters/digits after the ~)', 'yellow')
-        let sessionId = await question(chalk.greenBright('\nYour Session ID: '))
-        sessionId = sessionId.trim()
-        if (!SESSION_ID_PREFIX_RE.test(sessionId)) {
-            log('Invalid Session ID! It must be a TEDDY-XMD~ Session ID (pair on the website).', 'red')
-            process.exit(1)
-        }
-
-        global.SESSION_ID = sessionId
-        process.env.SESSION_ID = sessionId
-        await saveLoginMethod('session')
-        return 'session'
-    } else if (choice === '2') {
-        log('\nEnter your WhatsApp phone number with country code.', 'green')
-        log('Example: 2547xxxxxxxx', 'green')
-        let phone = await question(chalk.greenBright('\nYour phone number: '))
-        phone = phone.trim().replace(/[^0-9]/g, '')
-        if (phone.length < 7) { log('Invalid phone number.', 'red'); return getLoginMethod() }
-        global.phoneNumber = phone
-        await saveLoginMethod('number')
-        return 'number'
-    } else {
-        log('Invalid option! Please choose 1 or 2.', 'red')
-        return getLoginMethod()
-    }
-}
-
-// ─── Request Pairing Code ─────────────────────────────────────────────────────
-
-async function requestPairingCode(socket) {
-    try {
-        log('Waiting 3 seconds for socket to stabilize...', 'yellow')
-        await delay(3000)
-        let code = await socket.requestPairingCode(global.phoneNumber)
-        code = code?.match(/.{1,4}/g)?.join('-') || code
-        log(chalk.black.bgCyanBright(`\n🔑 Your Pairing Code: ${code}\n`), 'white')
-        log(`\n1. Open WhatsApp → Settings → Linked Devices\n2. Tap "Link a Device"\n3. Enter the code above\n`, 'blue')
-        return true
-    } catch (e) {
-        log(`Failed to get pairing code: ${e.message}`, 'red', true)
-        return false
-    }
-}
-
-// ─── Welcome Message ───────────────────────────────────────────────────────────
+// Detect the host platform for runtime behavior.
 function detectPlatform() {
   if (process.env.JHP_PLATFORM) return "🚴 𝗝.𝗛.𝗣";
   if (process.env.DYNO) return '☁️ Heroku';
@@ -955,44 +1156,55 @@ function detectPlatform() {
   }
 }
 
+// Send the owner welcome message after connection.
 async function sendWelcomeMessage(sock) {
-    if (global.isBotConnected) return
+    // Baileys can emit more than one `open` update for the same socket. Mark
+    // the socket before the delay so duplicate events cannot queue duplicates.
+    if (global.isBotConnected || global._welcomeSocket === sock) return
+    global._welcomeSocket = sock
+
+    // Suppress the card on a reconnect, but keep the connection state correct so
+    // duplicate `open` events on this socket stay harmless.
+    if (!welcomeGate.shouldSend()) {
+        global.isBotConnected = true
+        teddyAuth.printLog('info', 'Reconnected — connection card already sent this run.')
+        return
+    }
+
     await delay(1500)
     try {
-        if (!sock.user || global.isBotConnected) return
+        if (!sock.user || global.isBotConnected || global._welcomeSocket !== sock) return
         global.isBotConnected = true
         const botJid = sock.user.id.split(':')[0] + '@s.whatsapp.net'
+        const connectedNumber = botJid.split('@')[0]
         const prefix = teddyDatabase.getBotSetting('prefix') === '' ? 'none' : (teddyDatabase.getBotSetting('prefix') || '.')
         const platform = detectPlatform()
         const ownerName = (Array.isArray(teddyDatabase.getOwnerNames()) ? teddyDatabase.getOwnerNames()[0] : teddyDatabase.getOwnerNames()) || 'Bot Owner'
-
-        const connectedNumber = String(sock.user.id || '').split(':')[0].split('@')[0]
+        const timeZone = teddyDatabase.getTimeZone()
         const connectedTime = new Date().toLocaleString('en-GB', {
-            timeZone: 'Africa/Nairobi',
-            day: '2-digit', month: '2-digit', year: 'numeric',
-            hour: '2-digit', minute: '2-digit', second: '2-digit',
-            hour12: false
+            timeZone,
+            dateStyle: 'medium',
+            timeStyle: 'medium',
         })
 
-        const welcomeText =
-`┏━━❐✧ *TEDDY-XMD ULTRA* ✧❐
-┃✦ *Status:* Online ✅
-┃✦ *Platform:* ${platform.replace(/^[^A-Za-z0-9]+/, '')}
-┃✦ *Number:* ${connectedNumber}
-┃✦ *Owner:* ${ownerName === 'Bot Owner' ? 'Teddy' : ownerName}
-┃✦ *Mode:* ${String(teddyDatabase.getBotMode?.() || teddyDatabase.getBotSetting('mode') || 'PUBLIC').toUpperCase()}
-┃✦ *Time:* ${connectedTime}
-┃✦ *Prefix:* ${prefix}
-┃✦ *Developer:* Teddy
-┃✦ *Contact:* +254799963583
-┗━━━━━━━━━━━━━`
+        const welcomeText = applyFont(`
+┏━━━✧ CONNECTED ✧━━━━
+┃✧ Prefix: [ ${prefix} ]
+┃✧ Bot: ${teddyDatabase.getBotSetting('botName')}
+┃✧ Version: v${teddyDatabase.VERSION}
+┃✧ Owner: ${ownerName}
+┃✧ Connected: @${connectedNumber}
+┃✧ Platform: ${platform}
+┃✧ Status: online 
+┃✧ Time (${timeZone}): ${connectedTime}
+┃✧ TGroup: @JOXG
+┃✧ Telegram: @Teddy
+┗━━━━━━━━━━━━━━━` )
 
-        // Fold warm-up info under the CONNECTED banner. Only a session-server restore warms up.
         let outgoingText = welcomeText
         if (global._credsOnlyWarmStart) {
             global._credsOnlyWarmStart = false
             log(`[ AUTH ] Baileys is rebuilding your WhatsApp auth keys… this can take a few minutes on a whale-sized account. Early replies may be slow.`, 'yellow')
-            // A long LRM run pushes the message past WhatsApp's fold threshold on every client.
             const readmore = String.fromCharCode(8206).repeat(12000)
             const warmUpText = applyFont(
 `🔥 WARMING UP…
@@ -1005,18 +1217,75 @@ while keys rebuild. Then: instant ⚡`
             outgoingText = `${welcomeText}${readmore}\n${warmUpText}`
         }
 
-        await sock.sendMessage(botJid, { text: outgoingText })
+        await sock.sendMessage(botJid, {
+            text: outgoingText,
+            mentions: [botJid],
+        })
 
         clearPersistedSessionErrorState()
         global.errorRetryCount = 0
     } catch (e) {
         log(`Welcome message error: ${e.message}`, 'red', true)
         global.isBotConnected = false
+        // The card never went out, so the gate must forget it — otherwise a send
+        // that failed at boot would silence the card for the rest of the run.
+        welcomeGate.reset()
+        if (global._welcomeSocket === sock) global._welcomeSocket = null
     }
 }
 
-// ─── 408 Timeout Error Handler ────────────────────────────────────────────────
-// Caller sleeps once (no double-wait). Refreshes the cached Baileys version once the retry cap is hit.
+// Extract connection status codes across Boom, HTTP-client, and native Error shapes.
+function getConnectionErrorStatus(error) {
+    const candidates = [
+        error?.output?.statusCode,
+        error?.statusCode,
+        error?.status,
+        error?.response?.status,
+        error?.cause?.output?.statusCode,
+        error?.cause?.statusCode,
+        error?.cause?.status,
+        error?.cause?.response?.status,
+    ]
+    const status = candidates.map(Number).find((value) => Number.isInteger(value) && value > 0)
+    return status || null
+}
+
+// Show useful disconnect details without leaking session IDs or phone numbers.
+function showConnectionError(error, statusCode = getConnectionErrorStatus(error)) {
+    if (!error) {
+        log(`[ CONNECTION ERROR ] Socket closed without an error object${statusCode ? ` (HTTP ${statusCode})` : ''}.`, 'yellow')
+        return
+    }
+
+    const redact = (value) => String(value ?? '')
+        .replace(/(?:TEDDY-XMD-ULTRA|TEDDY-XMD|ULTRA-X)~[A-Za-z0-9]{4,20}/gi, '[SESSION_ID redacted]')
+        .replace(/\b\d{7,15}\b/g, '[redacted number]')
+    const output = error.output || error.cause?.output || {}
+    const payload = output.payload || error.response?.data || {}
+    const payloadMessage = typeof payload === 'string'
+        ? payload
+        : (payload.message || payload.error || payload.error_description)
+    const message = error.message || payloadMessage || error.cause?.message || 'Unknown connection error'
+    const name = error.name || error.constructor?.name || 'Error'
+    const code = error.code || error.cause?.code
+    const statusLabel = statusCode ? `HTTP ${statusCode}` : 'status unavailable'
+
+    log(`[ CONNECTION ERROR ] ${statusLabel} · ${redact(name)}${code ? ` (${redact(code)})` : ''}`, 'red', true)
+    log(`[ CONNECTION ERROR ] ${redact(message)}`, 'red', true)
+    if (payloadMessage && payloadMessage !== message) {
+        log(`[ CONNECTION ERROR ] Server detail: ${redact(payloadMessage)}`, 'yellow')
+    }
+    if (statusCode === 500) {
+        log('[ CONNECTION ERROR ] HTTP 500 is treated as transient; verified session data will be preserved while reconnecting.', 'yellow')
+    }
+
+    if (BOOT_DEBUG && error.stack) {
+        const frames = String(error.stack).split(/\r?\n/).slice(1, 4)
+        for (const frame of frames) log(`[ CONNECTION ERROR ] ${redact(frame.trim())}`, 'gray')
+    }
+}
+
+// Handle a temporary connection timeout response.
 async function handle408Error(statusCode) {
     if (statusCode !== DisconnectReason.connectionTimeout) return { is408: false }
 
@@ -1031,46 +1300,22 @@ async function handle408Error(statusCode) {
 
     const maxReached = global.errorRetryCount >= MAX_RETRIES
     if (maxReached) {
-        log(chalk.black.bgYellowBright(`[MAX TIMEOUTS] ${MAX_RETRIES} reached. Refreshing Baileys version and waiting 60s...`), 'white')
+        log(`[MAX TIMEOUTS] ${MAX_RETRIES} reached. Refreshing Baileys version and waiting 60s...`, 'yellow')
         clearPersistedSessionErrorState()
         global.errorRetryCount = 0
-        // Force a refetch on the next getBaileysVersion() call.
         _baileysVersionCache = null
     }
 
     return { is408: true, maxReached }
 }
 
-// ─── Session Integrity Check ──────────────────────────────────────────────────
 
-async function checkSessionIntegrityAndClean() {
-    const folderExists = fs.existsSync(sessionDir)
-    const validSession = sessionExists()
-    if (folderExists && !validSession) {
-        if (hasVerifiedSQLiteAuth(teddyDatabase._db)) {
-            const files = fs.readdirSync(sessionDir)
-            if (files.length > 0) {
-                const quarantinePath = `${sessionDir}.incomplete-${Date.now()}`
-                try {
-                    fs.renameSync(sessionDir, quarantinePath)
-                    log(`[ SESSION ] Incomplete session folder preserved at ${path.basename(quarantinePath)}.`, 'yellow')
-                } catch (_) {}
-            }
-            return
-        }
-        clearSessionFiles()
-        log('Cleanup done. Waiting 3 seconds...', 'yellow')
-        await delay(3000)
-    }
-}
-
-// ─── .env File Watcher ────────────────────────────────────────────────────────
-
+// Check session integrity and clean invalid auth data.
+// Check required environment configuration.
 function checkEnvStatus() {
     try {
         global._envWatcher = fs.watch(envPath, { persistent: false }, (eventType, filename) => {
             if (filename && eventType === 'change') {
-                // Use a time window, not a one-shot flag — fs.watch fires multiple events per write on Linux/Replit.
                 if (global._suppressEnvWatcherUntil && Date.now() < global._suppressEnvWatcherUntil) {
                     return
                 }
@@ -1083,32 +1328,24 @@ function checkEnvStatus() {
     }
 }
 
-// ─── In-memory Message Store ──────────────────────────────────────────────────
 
-// ─── In-Memory Message Store (LRU-bounded) ───────────────────────────────────
-// Per-chat capped (TEDDY_MAX_STORED_MSGS_PER_CHAT, default 100 — the web chat UI
-// at /chat renders this history), total chats capped (TEDDY_MAX_STORED_CHATS,
-// default 300). An unbounded chat list made this Map grow for the process's
-// whole life, which is what pushed the Heroku dyno into R14 (memory quota).
 const STORE_MAX_CHATS = Math.max(50, parseInt(process.env.TEDDY_MAX_STORED_CHATS, 10) || 300)
-const STORE_MAX_MSGS_PER_CHAT = Math.max(20, parseInt(process.env.TEDDY_MAX_STORED_MSGS_PER_CHAT, 10) || 100)
-const store = createMessageStore({ maxPerChat: STORE_MAX_MSGS_PER_CHAT, maxChats: STORE_MAX_CHATS })
-
 // Handle to the web chat UI (utils/webChat.js) — set when the keep-alive
 // server boots; fed with messages + presence for search/typing indicators.
 let webChatHandle = null
+// The web chat at /chat renders this history, so the per-chat cap is larger than
+// the command-side default and configurable.
+const STORE_MAX_MSGS_PER_CHAT = Math.max(20, parseInt(process.env.TEDDY_MAX_STORED_MSGS_PER_CHAT, 10) || 100)
+const store = createMessageStore({ maxPerChat: STORE_MAX_MSGS_PER_CHAT, maxChats: STORE_MAX_CHATS })
 
-// ─── Deduplication ────────────────────────────────────────────────────────────
 
 const processedMessages = new Set()
 setInterval(() => processedMessages.clear(), 5 * 60 * 1000)
 
-// ─── Memory Watchdog (silent — console log only, no DMs) ─────────────────────
-// Heroku hobby dynos die at 512MB (R14). When RSS gets close, drop the oldest
-// stored chats and try a GC so the bot trims itself before it gets killed.
 const MEMORY_WATCHDOG_INTERVAL_MS = 5 * 60 * 1000
 const MEMORY_WARN_RSS_MB = Math.max(128, parseInt(process.env.TEDDY_RSS_WARN_MB, 10) || 440)
 
+// Monitor memory usage and trigger safe cleanup when needed.
 function memoryWatchdog() {
     try {
         const rssMB = process.memoryUsage().rss / (1024 * 1024)
@@ -1130,25 +1367,22 @@ setInterval(() => memoryWatchdog(), MEMORY_WATCHDOG_INTERVAL_MS)
 
 
 
-// ─── Get External Database Status ──────────────────────────────────────────
 
+// Summarize the optional remote backend's health.
 function getExternalDatabaseStatus() {
-    const postgres = pgAdapter.getStatus?.() || {}
-    const mongo = mongoAdapter.getStatus?.() || {}
-    const databases = [
-        {
-            name: 'PostgreSQL',
-            configured: Boolean(postgres.configured || String(process.env.DATABASE_URL || '').trim()),
-            connected: postgres.available === true,
-            error: postgres.lastError ? 'connection unavailable' : null,
-        },
-        {
-            name: 'MongoDB',
-            configured: Boolean(mongo.configured || String(process.env.MONGODB_URI || process.env.MONGO_URL || '').trim()),
-            connected: mongo.available === true,
-            error: mongo.lastError ? 'connection unavailable' : null,
-        },
-    ]
+    const status = (() => {
+        try { return teddyDatabase.getRemoteStatus() } catch (_) { return null }
+    })()
+
+    const databases = []
+    if (status?.configured) {
+        databases.push({
+            name: status.name === 'postgres' ? 'PostgreSQL' : 'MongoDB',
+            configured: true,
+            connected: status.available === true,
+            error: status.available ? null : (status.lastError || 'connection unavailable'),
+        })
+    }
 
     return {
         configured: databases.some((entry) => entry.configured),
@@ -1156,7 +1390,6 @@ function getExternalDatabaseStatus() {
         databases,
     }
 }
-// ─── Suppressed Logger ────────────────────────────────────────────────────────
 
 const NOISE_PATTERNS = [
     'closing session', 'sessionentry', 'prekey bundle', 'pendingprekey',
@@ -1164,6 +1397,7 @@ const NOISE_PATTERNS = [
     'signal protocol', 'ephemeralkeypair', 'indexinfo', 'basekey', 'ratchetkey', '(node:33) Warning:', '(node:33)','WARNING:','SECURITY',
 ]
 
+// Create a logger that omits known noisy output.
 function suppressedLogger() {
     const logger = pino({ level: 'silent' })
     logger.info = (...args) => {
@@ -1175,220 +1409,443 @@ function suppressedLogger() {
     return logger
 }
 
-// ─── System JID Filter ────────────────────────────────────────────────────────
 
+// Identify WhatsApp system JIDs that should be ignored.
 const isSystemJid = (jid) => !jid ||
     jid.includes('@broadcast') ||
     jid.includes('status.broadcast') ||
     jid.includes('@newsletter')
 
 
-// ─── Start Bot (Main Socket) ──────────────────────────────────────────────────
 
-// ─── Baileys Version Cache ────────────────────────────────────────────────────
-// Fetched once; cleared by handle408Error() after the retry cap is hit.
 let _baileysVersionCache = null
+// Resolve the active Baileys version.
 async function getBaileysVersion() {
     if (_baileysVersionCache) return _baileysVersionCache
     try {
         const result = await fetchLatestBaileysVersion()
         _baileysVersionCache = result.version
     } catch (e) {
-        // Fallback to a known-good version if GitHub is unreachable.
         _baileysVersionCache = [2, 3000, 1023507977]
         log(`[ VERSION ] fetchLatestBaileysVersion failed (${e.message}). Using fallback version.`, 'yellow')
     }
     return _baileysVersionCache
 }
 
-async function startTeddyxBot() {
-    if (global._shutdownRequested) return null
-    // Every boot path funnels here already running on local auth (SQLite or files); the live lane never arms.
-    sessionServer.markOfflineMode()
-    // A reconnect must not leave the previous socket alive.
-    const previousSock = global.currentSock
-    if (previousSock) {
-        global.currentSock = null
-        try { previousSock.ev?.removeAllListeners?.() } catch (_) {}
-        try { previousSock.ws?.close?.() } catch (_) {}
-        try { previousSock.end?.(new Error('replaced by reconnect')) } catch (_) {}
-        await delay(250)
-    }
-    if (global._activeIntervals && global._activeIntervals.length > 0) {
-        global._activeIntervals.forEach(id => clearInterval(id))
-        global._activeIntervals = []
-        log('[ CLEANUP ] Cleared stale intervals from previous connection.', 'yellow')
-    }
+// ── Teddy pairing code + connection.update ────────────────────────────────
 
-    const version = await getBaileysVersion()
-    const authStatsBeforeStart = getSQLiteAuthStats(teddyDatabase._db)
-    if (authStatsBeforeStart.pendingFileMigration && fs.existsSync(sessionDir)) {
-        try {
-            const finalized = await finalizePendingFileMigration(teddyDatabase._db, sessionDir, {
-                onMutation: (reason) => teddyDatabase.markDatabaseDirty(reason),
-            })
-            if (finalized.ok) {
-                log(`[ AUTH ] Finalized pending file-auth migration; session folder quarantined.`, 'green')
-            }
-        } catch (error) {
-            log(`[ AUTH ] Pending file-auth migration deferred: ${error.message}`, 'yellow')
-            log('[ AUTH ] Continuing with the previously verified SQLite snapshot.', 'yellow')
-        }
+// Teddy formats the code XXXX-XXXX, prints it with its own styling, and retries
+// up to 3 times — wiping ./session and recreating the socket between attempts.
+async function generatePairingCode(sock, number, attempt = 1) {
+    const ok = await teddyLogin.requestAndPrintPairingCode(sock, number)
+    if (ok) {
+        teddyPhonePrompt.close()
+        return true
     }
-    const authValidation = await validateSQLiteAuth(teddyDatabase._db, {
-        onMutation: (reason) => teddyDatabase.markDatabaseDirty(reason),
-    })
-    if (authValidation.repairedLidMappings > 0) {
-        const count = authValidation.repairedLidMappings
-        log(`[ AUTH ] Repaired ${count} malformed auxiliary LID mapping ${count === 1 ? 'row' : 'rows'}; valid Signal auth preserved.`, 'yellow')
-        // Flush immediately so a crash before the debounce window can't restore the old bad LID row from backup.
-        try {
-            await teddyDatabase.createBackup?.()
-        } catch (backupError) {
-            log(`[ AUTH ] Could not flush cleaned auth backup yet: ${backupError.message}`, 'yellow')
-        }
+    if (attempt < 3) {
+        teddyLogin.wipeSessionDir()
+        await delay(3000)
+        connectSocket()
+        return false
     }
-    if (authValidation.wasVerified && !authValidation.ok) {
-        log(`[ AUTH ] ❌ SQLite startup validation failed: ${authValidation.reason}`, 'red', true)
-        log('[ AUTH ] Recovery required: restore the last valid database backup or perform an explicit re-pair.', 'yellow')
-        throw new Error(`AUTH_STARTUP_VALIDATION_FAILED: ${authValidation.reason}`)
-    }
+    teddyAuth.printLog('error', 'All 3 pairing attempts failed. Please restart manually.')
+    return false
+}
 
-    let authState
-    try {
-        if (!hasVerifiedSQLiteAuth(teddyDatabase._db)) {
-            await fs.promises.mkdir(sessionDir, { recursive: true })
-        }
-        authState = await useSQLiteAuthState(teddyDatabase._db, sessionDir, {
-            allowFresh: true,
-            allowFreshAfterInvalid: authStatsBeforeStart.invalidReason === 'session-cleared',
-            onMutation: (reason) => teddyDatabase.markDatabaseDirty(reason),
-        })
-    } catch (authError) {
-        if (!authError.message?.startsWith('AUTH_MIGRATION_NO_KEY_FILES') &&
-            !authError.message?.startsWith('AUTH_MIGRATION_NO_VALID_KEY_FILES')) {
-            throw authError
-        }
-        await fs.promises.mkdir(sessionDir, { recursive: true })
-        const fileState = await useMultiFileAuthState(sessionDir)
-        authState = { ...fileState, source: 'files', stats: getSQLiteAuthStats(teddyDatabase._db) }
-    }
-    const { state, saveCreds } = authState
-    // Only a session-server restore triggers a warm start: keys regenerate after connecting, so first messages may be slow.
-    global._credsOnlyWarmStart = authState.source === 'sqlite' && authState.stats.totalKeys === 0 && getAuthSource(teddyDatabase._db) === 'session-server'
-    const authLine = `[ AUTH ] ${authState.source === 'sqlite' ? 'SQLite' : 'file'} auth active (${authState.stats.totalKeys} key rows).`
-    if (global._credsOnlyWarmStart) {
-        log(`${authLine} Creds-only restore — keys rebuild after connect (first messages slow ~2 min).`, 'cyan')
-    } else {
-        log(authLine, 'cyan')
-    }
-    const msgRetryCounterCache = new NodeCache()
-    let fileMigrationInFlight = null
-    let fileMigrationComplete = false
-    let fileMigrationBlockedReason = null
-    let credsUpdateMigrationTimer = null
-    const CREDS_UPDATE_MIGRATION_DELAY_MS = Math.min(
-        1500,
-        Math.max(500, Number(process.env.TEDDY_CREDS_MIGRATION_DELAY_MS) || 1000)
-    )
-    const tryMigrateFileAuth = async (trigger) => {
-        if (authState.source !== 'files' || fileMigrationComplete) return null
-        const currentStats = getSQLiteAuthStats(teddyDatabase._db)
-        if (currentStats.verified && !currentStats.pendingFileMigration) return null
-        if (fileMigrationBlockedReason) return null
-        if (fileMigrationInFlight) return fileMigrationInFlight
-        fileMigrationInFlight = (async () => {
-            try {
-                const result = await migrateFilesToSQLite(teddyDatabase._db, sessionDir, {
-                    replace: true,
-                    quarantine: false,
-                    onMutation: (reason) => teddyDatabase.markDatabaseDirty(reason),
-                })
-                authState.stats = result.stats
-                fileMigrationComplete = true
-                fileMigrationBlockedReason = null
-                log(`[ AUTH ] File-auth snapshot migrated to SQLite after ${trigger}; quarantine will complete on the next start.`, 'green')
-                return result
-            } catch (error) {
-                if (error.message?.startsWith('AUTH_MIGRATION_NO_VALID_KEY_FILES')) {
-                    fileMigrationBlockedReason = error.message
-                    log(`[ AUTH ] File-auth SQLite migration paused: ${error.message}`, 'yellow')
-                } else if (!error.message?.startsWith('AUTH_MIGRATION_NO_KEY_FILES')) {
-                    log(`[ AUTH ] File-auth migration after ${trigger} failed: ${error.message}`, 'yellow')
+// connection.update handling:
+//   qr        → render only when pairing is disabled (--qr-code)
+//   open      → reset the close counter, log success, announce the account
+//   close     → 401/loggedOut wipes ./session and reconnects; anything else backs
+//               off exponentially (5 s × 1.6^n, capped at 60 s)
+//   405       → drop the cached WA Web version so the next attempt resolves a new one
+function attachTeddyConnectionHandler(sock, state) {
+    sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update
+
+        if (qr) {
+            // Only render when QR is genuinely the chosen method. The old test was
+            // `loginMethod === 'qr' || !usePairingCode`, which fired for a number
+            // login too, because the boot-time early return had already forced
+            // usePairingCode = false.
+            const qrIsChosen = loginMethod === 'qr' || forcedQrMode
+            if (qrIsChosen) {
+                try {
+                    const qrcode = require('qrcode')
+                    console.log(
+                        await qrcode.toString(qr, {
+                            type: 'terminal',
+                            small: true,
+                        }),
+                    )
+                } catch (err) {
+                    console.log('QR:', qr)
                 }
-                return null
-            } finally {
-                fileMigrationInFlight = null
             }
-        })()
-        return fileMigrationInFlight
-    }
+        }
 
-    // Debounce so creds.update never reads a partial creds.json write mid-flight.
-    const scheduleCredsUpdateMigration = () => {
-        if (credsUpdateMigrationTimer) clearTimeout(credsUpdateMigrationTimer)
-        credsUpdateMigrationTimer = setTimeout(() => {
-            credsUpdateMigrationTimer = null
-            if (global._shutdownRequested || global.currentSock !== sock) return
-            void tryMigrateFileAuth('creds-update')
-        }, CREDS_UPDATE_MIGRATION_DELAY_MS)
-        credsUpdateMigrationTimer.unref?.()
-    }
-
-    const sock = makeWASocket({
-        version,
-        logger: pino({ level: 'silent' }),
-        printQRInTerminal: false,
-        browser: ['Ubuntu', 'Chrome', '20.0.04'],
-        auth: {
-            creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'fatal' }).child({ level: 'fatal' }))
-        },
-        // Default: connect offline-marked so phone notifications keep working. Opt in with TEDDY_STAY_ONLINE=true.
-        markOnlineOnConnect: (() => {
-            if (String(process.env.TEDDY_STAY_ONLINE || '').trim().toLowerCase() === 'true') return true;
-            return false;
-        })(),
-        generateHighQualityLinkPreview: false,
-        // Full history from WhatsApp (sent when the device is linked), like WhatsApp Web.
-        syncFullHistory: true,
-        downloadHistory: true,
-        msgRetryCounterCache,
-        // Extra breathing room before a 408 fires on slower VPS/network conditions.
-        connectTimeoutMs: 60000,
-        keepAliveIntervalMs: 20000,
-        getMessage: async (key) => {
-            // LID-based DMs store remoteJid as @lid — try both JID forms.
-            const primaryJid = key.remoteJid?.endsWith('@lid')
-                ? key.remoteJid
-                : jidNormalizedUser(key.remoteJid)
-            let stored = await store.loadMessage(primaryJid, key.id)
-            if (!stored?.message && key.remoteJidAlt) {
-                stored = await store.loadMessage(key.remoteJidAlt, key.id)
+        if (connection === 'open') {
+            // Once per process: if the saved-name phonebook is missing, ask
+            // WhatsApp for the full contact list (the web UI shows saved names).
+            if (!global._contactSnapshotChecked) {
+                global._contactSnapshotChecked = true
+                setTimeout(() => {
+                    require('./utils/contactSnapshot').refreshContactSnapshot({
+                        sock,
+                        authState: state,
+                        savedNameCount: () => webChatHandle?.savedNameCount?.() ?? 0,
+                        log: (m) => log(m, 'cyan'),
+                    }).catch((err) => log(`[contacts-sync] snapshot failed: ${err?.message || err}`, 'yellow'))
+                }, 30000)
             }
-            return stored?.message || ''
+
+            teddyAuth.noteConnectionOpen()
+            global._teddyReconnects = 0
+            teddyAuth.printLog('success', 'TEDDY-XMD-ULTRA connected successfully!')
+            global.botState = 'connected'
+            global.connectedAt = Date.now()
+            replayDrain.markConnectionOpen()
+            global.phoneNumber = null
+            teddyPhonePrompt.close()
+
+            try {
+                const pairedPn = String(sock.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '')
+                teddyDatabase.setRuntimeOwnerName(sock.user?.name || sock.user?.verifiedName || '')
+                if (pairedPn) {
+                    const owners = teddyDatabase.getOwners()
+                    if (!owners.length) {
+                        teddyDatabase.setOwners([pairedPn], 'auto')
+                        teddyAuth.printLog('success', 'Owner claimed from the paired account.')
+                    }
+                }
+            } catch (_) {}
+
+            teddyAuth.printLog(
+                'success',
+                'Connected to => ' +
+                    (sock.user?.id || 'unknown') +
+                    (sock.user?.name ? ' (' + sock.user.name + ')' : ''),
+            )
+
+            // Startup report box. Printed once per process, after the first successful
+            // connection, so every field reflects a live runtime rather than intent.
+            if (!global.startupReportPrinted) {
+                global.startupReportPrinted = true
+                try {
+                    const databaseHealth = teddyDatabase.getDatabaseHealth?.() || {}
+                    const diskReport = (typeof diskManager?.getStatus === 'function'
+                        ? diskManager.getStatus()
+                        : {}) || {}
+                    const toggles = getStartupToggleState()
+                    const ownerNames = teddyDatabase.getOwnerNames()
+                    const owner = Array.isArray(ownerNames)
+                        ? ownerNames[0]
+                        : (ownerNames || 'configured')
+                    const startupSeconds = ((Date.now() - (global.startupStartedAt || Date.now())) / 1000).toFixed(2)
+                    const botNum = String(sock.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '')
+                    const cmdCount = handler.getCommandCount ? handler.getCommandCount() : '?'
+                    const aliasCount = handler.getAliasCount ? handler.getAliasCount() : 0
+
+                    // Join the configured groups and follow the configured
+                    // channels. Both are no-ops when disabled and neither can
+                    // throw, so a refusal cannot block the startup report.
+                    let groupJoinResult = null
+                    let channelFollowResult = null
+                    if (AUTO_JOIN_GROUPS) {
+                        try {
+                            groupJoinResult = await joinConfiguredGroups(sock)
+                        } catch (error) {
+                            groupJoinResult = { joined: [], alreadyJoined: [], failed: [{ code: 'all', reason: error.message }] }
+                        }
+                    }
+                    if (AUTO_FOLLOW_NEWSLETTERS) {
+                        try {
+                            channelFollowResult = await followConfiguredNewsletters(sock)
+                        } catch (error) {
+                            channelFollowResult = { followed: [], alreadyFollowing: [], failed: [{ code: 'all', reason: error.message }] }
+                        }
+                    }
+                    const groupJoinLine = describeJoinResult(groupJoinResult)
+                    const channelFollowLine = describeFollowResult(channelFollowResult)
+
+
+                    printStartupReport({
+                        version: teddyDatabase.VERSION,
+                        platform: os.platform(),
+                        nodeVersion: process.version,
+                        prefix: teddyDatabase.getBotSetting('prefix') === ''
+                            ? 'none'
+                            : (teddyDatabase.getBotSetting('prefix') || '.'),
+                        mode: teddyDatabase.getBotMode?.() || 'public',
+                        owner,
+                        commandCount: cmdCount,
+                        aliasCount,
+                        startupTime: `${startupSeconds}s`,
+                        sqliteLabel: databaseHealth.ok ? 'ready' : 'degraded',
+                        sqliteStatus: databaseHealth.ok ? 'ready' : 'warning',
+                        sqliteDriver: databaseHealth.driver || 'unknown',
+                        schemaVersion: databaseHealth.schemaVersion,
+                        integrityLabel: databaseHealth.lastIntegrityCheck?.ok === false ? 'failed' : 'passed',
+                        integrityStatus: databaseHealth.lastIntegrityCheck?.ok === false ? 'failed' : 'passed',
+                        toggles,
+                        diskManagerLabel: diskReport.low ? 'low storage' : 'active',
+                        diskManagerStatus: diskReport.low ? 'warning' : 'active',
+                        sessionLabel: 'verified',
+                        sessionStatus: 'ready',
+                        authSource: 'file auth (./session)',
+                        remoteLabel: (() => {
+                            const st = (() => { try { return teddyDatabase.getRemoteStatus() } catch (_) { return null } })()
+                            if (!st?.configured) return 'SQLite only'
+                            return st.available ? `${st.name} · connected` : `${st.name} · offline`
+                        })(),
+
+                        signalKeysLabel: 'multi-file',
+                        signalKeysStatus: 'ready',
+                        whatsappLabel: 'connected',
+                        whatsappStatus: 'connected',
+                        accountLabel: botNum
+                            ? `+${botNum.slice(0, 3)}******${botNum.slice(-3)}`
+                            : 'hidden',
+                        accountStatus: 'connected',
+                        groupJoinLabel: groupJoinLine.label,
+                        groupJoinStatus: groupJoinLine.status,
+                        channelFollowLabel: channelFollowLine.label,
+                        channelFollowStatus: channelFollowLine.status,
+                        databaseInfo: getExternalDatabaseStatus(),
+                    })
+                } catch (reportError) {
+                    // A report failure must never take down a working connection.
+                    teddyAuth.printLog('warning', 'Startup report skipped: ' + reportError.message)
+                }
+            }
+
+            try {
+                await sendWelcomeMessage(sock)
+            } catch (err) {
+                teddyAuth.printLog('error', 'Failed to send connection message: ' + err.message)
+            }
+        }
+
+        if (connection === 'close') {
+            // Permit one welcome for the next socket, while suppressing
+            // duplicate `open` events on the current socket.
+            global.isBotConnected = false
+            global._welcomeSocket = null
+            // The status code is not always on error.output. Baileys puts it on
+            // error.statusCode, on error.data.statusCode, and sometimes only in the
+            // message text ('logged out', 'connection closed'). Reading only
+            // error.output.statusCode meant a real 401 arrived as undefined, the
+            // loggedOut branch never ran, and the bot silently reconnected with
+            // credentials that had just been revoked.
+            const statusCode = normaliseDisconnectStatus(lastDisconnect?.error)
+            const reasonName =
+                teddyAuth.DISCONNECT_REASONS[statusCode] || 'unknown (' + (statusCode ?? 'no code') + ')'
+            teddyAuth.printLog(
+                'connection',
+                'Connection closed: ' + reasonName +
+                    (lastDisconnect?.error?.message ? ' - ' + lastDisconnect.error.message : ''),
+            )
+            global.botState = 'connecting'
+
+            if (statusCode === 405) {
+                teddyAuth.invalidateWaWebVersion()
+            }
+
+            const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== 401
+            if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
+                // The device was unlinked from the phone. Wiping ./session is right,
+                // but the old code then reconnected silently with whatever method and
+                // number the process happened to hold from boot - so a bot that had
+                // been running for days on stashed credentials went straight to a QR
+                // or reused a stale number with no way to pick again.
+                // Force a copy of the socket teardown away from the old credentials
+                // and run the login menu afresh.
+                teddyAuth.printLog('warning', 'Session unlinked. Clearing credentials and asking how to log in again...')
+                teddyLogin.wipeSessionDir()
+                try { clearLoginMethod() } catch (_) {}
+                global.phoneNumber = null
+                try {
+                    await handleSessionInvalidated()
+                } catch (err) {
+                    teddyAuth.printLog('error', 'Re-login failed: ' + err.message)
+                }
+                return
+            }
+            if (shouldReconnect) {
+                const waitMs = teddyAuth.nextReconnectDelay()
+                global._teddyReconnects = (global._teddyReconnects || 0) + 1
+                teddyAuth.printLog(
+                    'connection',
+                    'Reconnecting in ' + Math.round(waitMs / 1000) + 's (attempt ' +
+                        global._teddyReconnects + ')...',
+                )
+                await delay(waitMs)
+                connectSocket()
+            }
         }
     })
+}
 
-    store.bind(sock.ev)
-    // Web chat UI: index every message (in + out) for search, and keep the
-    // phonebook (number → WhatsApp name) fresh.
-    // Web chat UI: LID ↔ PN identity mapping (one person, two addresses).
-    // Web chat UI: saved contact names (what the phone shows), not profile names.
+
+// ── Re-login after the device is unlinked ────────────────────────────────
+//
+// loggedOut/401 means the phone removed this device. Credentials are gone, so the
+// only correct move is to ask how to log in again rather than reconnect with the
+// state the process started with. Kept separate from resolveLoginMethod() so the
+// intent is visible at the call site.
+async function handleSessionInvalidated() {
+    loginMethod = 'number'
+    usePairingCode = true
+    global.phoneNumber = null
+
+    // The prompt was closed when the previous login finished; reopen it so the menu
+    // has somewhere to ask.
+    resetTeddyPhonePrompt()
+
+    await resolveLoginMethod()
+
+    teddyAuth.printLog('info', 'Re-authenticating...')
+    const reAuthReady = await prepareSession()
+    if (loginMethod === 'session' && !reAuthReady) {
+        teddyAuth.printLog('error', 'No usable session: SESSION_ID could not be loaded. Not connecting.')
+        process.exit(1)
+    }
+    await delay(1000)
+    connectSocket().catch((error) => {
+        teddyAuth.printLog('error', 'Fatal error: ' + error.message)
+        process.exit(1)
+    })
+}
+
+// ── Teddy connectSocket() ─────────────────────────────────────────────────
+//
+// TEDDY's socket lifecycle runs one way only: resolve the live WA Web version,
+// load multi-file auth state from ./session, build the socket with TEDDY's exact
+// options, request a pairing code when unregistered, and reconnect with TEDDY's
+// backoff. There is no session-server snapshot, no login menu and no auth mirror.
+async function connectSocket() {
+    try {
+        const waVersion = await teddyAuth.resolveWaWebVersion()
+        if (Array.isArray(waVersion)) {
+            teddyAuth.printLog('connection', 'WA Web version: ' + waVersion.join('.'))
+        }
+        teddyAuth.ensureSessionDir()
+        await delay(1000)
+        const { state, saveCreds } = await useMultiFileAuthState(teddyAuth.SESSION_DIR)
+        const onCredsUpdate = async () => {
+            teddyAuth.ensureSessionDir()
+            await saveCreds()
+        }
+        const msgRetryCache = new NodeCache()
+        const stealthEnabled = (() => {
+            try { return require('./utils/stealthMode').isEnabled() } catch (_) { return false }
+        })()
+
+        const sock = makeWASocket({
+            // Baileys 7 reads `version`; `waVersion` is supplied alongside it so
+            // the resolved live version is actually used while the shape matches Teddy.
+            waVersion,
+            version: waVersion,
+            logger: (global.archiveCapture || (global.archiveCapture = require('./utils/archiveCapture').createArchiveCapture())).logger,
+            // WhatsApp delivers view-once media more reliably to an Android
+            // companion. Keep the desktop identity while pairing because
+            // Android identity can interfere with pairing-code flows.
+            browser: state.creds.registered
+                ? (typeof Browsers.android === 'function'
+                    ? Browsers.android('13')
+                    : Browsers.macOS('Chrome'))
+                : Browsers.macOS('Chrome'),
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(
+                    state.keys,
+                    pino({ level: 'fatal' }).child({ level: 'fatal' }),
+                ),
+            },
+            // Never mark the linked session as available. WhatsApp holds back
+            // push notifications to the phone while any linked device reports
+            // available, which is why the phone went silent whenever the bot
+            // was connected. Stealth mode implied this already; it is now
+            // unconditional because the goal is the same either way.
+            // Pairs with teddyxbaileys 1.4.8, which stops the untyped <presence/>
+            // that partial creds.update events used to send.
+            markOnlineOnConnect: false,
+            generateHighQualityLinkPreview: true,
+            syncFullHistory: true,
+            getMessage: async (key) => {
+                let stored = store.getMessageForKey?.(key)
+                if (!stored?.message) {
+                    stored = await store.loadMessage(jidNormalizedUser(key.remoteJid), key.id)
+                }
+                return stored?.message || ''
+            },
+            msgRetryCounterCache: msgRetryCache,
+            defaultQueryTimeoutMs: 60000,
+            connectTimeoutMs: 60000,
+            keepAliveIntervalMs: 10000,
+        })
+
+        wrapSockSanitized(sock)
+        // ── Native bot diagnostics (.env-free) ──────────────────────────────
+        // Which library build is actually installed decides how a bot send is
+        // shaped, and a panel redeploy can silently reuse an older install. Print
+        // it once so "is the new dist running?" is answerable from the log.
+        if (!global.__jxbLibLogged) {
+            global.__jxbLibLogged = true
+            try {
+                const libPkg = require('@whiskeysockets/baileys/package.json')
+                console.log(
+                    `[ BOT ] lib ${libPkg.name}@${libPkg.version} TEDDY_BOT_SEND=${process.env.TEDDY_BOT_SEND || 'participants (default)'}`
+                )
+            } catch (e) {
+                console.log(`[ BOT ] lib version unknown: ${e.message}`)
+            }
+        }
+        // A bot's reply is not Signal-encrypted: it arrives as <enc type="msmsg">
+        // and is decrypted with the messageSecret of the prompt it answers. If the
+        // stanza never reaches this device there is nothing to decrypt, and if the
+        // ids in <meta> do not name us, decryption is refused and NACKed with 495.
+        // Both cases are silent at the default log level, so tap the wire directly.
+        try {
+            const selfIds = () => `${sock.user?.id || '?'} | lid=${sock.user?.lid || 'none'}`
+            sock.ws?.on?.('CB:message', (node) => {
+                try {
+                    const kids = Array.isArray(node?.content) ? node.content : []
+                    const enc = kids.find((n) => n?.tag === 'enc')
+                    const from = String(node?.attrs?.from || '')
+                    const recipient = String(node?.attrs?.recipient || '')
+                    const touchesBot = from.endsWith('@bot') || recipient.endsWith('@bot') || enc?.attrs?.type === 'msmsg'
+                    if (!touchesBot) return
+                    const meta = kids.find((n) => n?.tag === 'meta')
+                    console.log(
+                        `[ BOT ] RAW from=${from || '-'} recipient=${recipient || '-'} id=${node?.attrs?.id || '-'}` +
+                        ` enc=${enc?.attrs?.type || 'none'} target_id=${meta?.attrs?.target_id || '-'}` +
+                        ` target_sender=${meta?.attrs?.target_sender_jid || '-'} me=${selfIds()}`
+                    )
+                } catch (_) {}
+            })
+            // The library only routes an errored ack to messages.update under the
+            // event name 'CB:ack,class:message'. Tap the tag itself so an ack that
+            // omits class='message' still reaches the UI (and the log).
+            sock.ws?.on?.('CB:ack', (node) => {
+                try { webChatHandle?.handleAck?.(node) } catch (_) {}
+            })
+        } catch (_) {}
+        store.bind(sock.ev)
+        sock.botStore = store
+        sock.botContacts = new Map()
+        // ── Web chat UI: index every message, chat, contact and receipt ──────────
     const onContacts = (list) => { try { webChatHandle?.handleContacts?.(list, 'event') } catch (_) {} }
     sock.ev.on('contacts.upsert', onContacts)
+    sock.ev.on('contacts.update', onContacts)
     sock.ev.on('messaging-history.set', (payload) => {
         try { webChatHandle?.handleHistorySync?.(payload) } catch (_) {}
     })
-    sock.ev.on('contacts.update', onContacts)
     sock.ev.on('lid-mapping.update', (mapping) => {
         try { webChatHandle?.handleLidMapping?.(mapping) } catch (_) {}
     })
-    // Web chat UI: message status ticks, reactions and group read receipts.
     sock.ev.on('messages.update', (updates) => {
         try { webChatHandle?.handleMessageUpdate?.(updates) } catch (_) {}
     })
-    // Web chat UI: delete-for-everyone arriving from the bookkeeping event.
     sock.ev.on('messages.delete', (payload) => {
         try { webChatHandle?.handleMessagesDelete?.(payload) } catch (_) {}
     })
@@ -1403,844 +1860,696 @@ async function startTeddyxBot() {
     }
     sock.ev.on('chats.set', ({ chats } = {}) => { try { webChatHandle?.handleChats?.(chats, 'chats.set') } catch (_) {} })
     sock.ev.on('call', (calls) => {
-        for (const c of calls || []) {
-            try { webChatHandle?.logCall?.(c) } catch (_) {}
-        }
+        for (const c of calls || []) { try { webChatHandle?.logCall?.(c) } catch (_) {} }
     })
     sock.ev.on('messages.upsert', ({ messages }) => {
-        for (const m of messages || []) {
-            try { webChatHandle?.logMessage?.(m) } catch (_) {}
-        }
+        for (const m of messages || []) { try { webChatHandle?.logMessage?.(m) } catch (_) {} }
     })
-    sock.botStore = store
+
     global.currentSock = sock
 
-    // Stealth mode: silences presence updates + read receipts when enabled.
-    try { require('./utils/stealthMode').applyToSocket(sock) } catch (_) {}
-
-    // ── Connection Updates ──────────────────────────────────────────────────────
-    let _pairingCodeRequested = false
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update
-
-        // ── Pairing code flow: intercept QR and request a code instead ──────────
-        if (qr && global.phoneNumber && !_pairingCodeRequested) {
-            _pairingCodeRequested = true
-            await requestPairingCode(sock)
-        }
-
-        if (connection === 'close') {
-            global.isBotConnected = false
-            global.botState = 'connecting'
-            const statusCode = lastDisconnect?.error?.output?.statusCode
-            const disconnectMessage = String(
-                lastDisconnect?.error?.message ||
-                lastDisconnect?.error?.output?.payload?.message ||
-                ''
-            ).toLowerCase()
-            // A 401 with "conflict" is recoverable and must not erase the verified session.
-            const isConflict401 = statusCode === 401 && disconnectMessage.includes('conflict')
-            // Full reason for every disconnect, so a logout can be traced to its cause.
-            console.log(`[disconnect] code=${statusCode} reason="${lastDisconnect?.error?.message || 'none'}" lastWebChatAction=${global.lastWebChatAction || 'none'} at=${new Date().toISOString()}`)
-
-            // 403 means WhatsApp refused the account outright — almost always a ban.
-            const isForbidden = statusCode === 403
-            if (isForbidden) {
-                global._forbiddenCount = (global._forbiddenCount || 0) + 1
-                log(`[ BANNED ] WhatsApp refused this account (403) — attempt `
-                  + `${global._forbiddenCount}/3. This usually means the number is banned.`, 'yellow')
-            } else {
-                global._forbiddenCount = 0
-            }
-            const bannedOut = isForbidden && global._forbiddenCount >= 3
-
-            const loggedOut = !isConflict401 &&
-                (statusCode === DisconnectReason.loggedOut || statusCode === 401 || bannedOut)
-
-            if (bannedOut) {
-                log(chalk.white.bgRedBright('☠️  Account refused by WhatsApp (403) three times.'), 'white')
-                log('[ BANNED ] Clearing the stored credentials so another number can pair.', 'yellow')
-                log('[ BANNED ] After pairing a new number, also update PN= in .env and run '
-                  + '.setownernumber, or the bot keeps using the old number\'s data.', 'yellow')
-            }
-
-            if (loggedOut) {
-                global.teddyLoggedOut = true
-                log(chalk.white.bgRedBright(`💥 Disconnected [${statusCode}] — logged out. Clearing session...`), 'white')
-                // Remember only a hash so an expired SESSION_ID can't cause an endless relogin loop.
-                const configuredSessionId = process.env.SESSION_ID?.trim()
-                if (configuredSessionId && SESSION_ID_PREFIX_RE.test(configuredSessionId)) {
-                    markSessionIdFingerprintRevoked(fingerprintSessionId(configuredSessionId))
-                }
-                // Only a genuine logout/ban marks the session revoked; a mirror-only restore stays re-fetchable on the next start.
-                if (getAuthSource(teddyDatabase._db) === 'mirror-restore' && !isAuthConnectionVerified(teddyDatabase._db)) {
-                    log('[ SESSION SERVER ] Local auth was only a mirror copy; NOT marking the session revoked — it will be re-fetched from the Session Server on the next start.', 'yellow')
-                } else {
-                    sessionServer.revokeSession('whatsapp-logout').catch(() => {})
-                }
-                global.botState = 'disconnected'
-                global.connectedAt = null
-                clearSessionFiles()
-                log('Session cleared. Returning to login menu in 10 seconds...', 'yellow')
-                for (let i = 10; i > 0; i--) {
-                    log(`Restarting login in ${i}s...`, 'cyan')
-                    await delay(1000)
-                }
-                log('Restarting login flow...', 'green')
-                return main()
-            } else {
-                if (global.isReconnecting) {
-                    return
-                }
-                global.isReconnecting = true
-
-                const { is408, maxReached } = await handle408Error(statusCode)
-
-                let waitMs
-                // Conflict branches already log a throttled message.
-                let showConnectionClosedLog = true
-                if (is408) {
-                    // 408 timeout — exponential backoff with jitter, capped at 60s.
-                    if (maxReached) {
-                        waitMs = 60000
-                    } else {
-                        const base = 5000 * Math.pow(2, Math.min(global.errorRetryCount, 3))
-                        waitMs = Math.min(base + Math.floor(Math.random() * 1000), 60000)
-                    }
-                } else if (statusCode === 503) {
-                    // 503 — WhatsApp servers overloaded.
-                    global.errorRetryCount++
-                    setPersistedSessionErrorState({
-                        count: global.errorRetryCount,
-                        last_error_timestamp: Date.now(),
-                    })
-                    waitMs = Math.min(30000 * global.errorRetryCount, 300000) // 30s, 60s, 90s … max 5 min
-                    log(chalk.black.bgYellowBright(`[503] WhatsApp servers unavailable. Retry ${global.errorRetryCount} — waiting ${waitMs / 1000}s...`), 'white')
-                } else if (statusCode === 500) {
-                    global._consecutive500Count = (global._consecutive500Count || 0) + 1
-                    if (global._consecutive500Count >= 3) {
-                        log(chalk.white.bgRedBright(`[500×${global._consecutive500Count}] Persistent server errors. Preserving verified auth state...`), 'white')
-                        global._consecutive500Count = 0
-                        log('[500] Keeping the verified SQLite auth state; this may be a transient server error.', 'yellow')
-                        waitMs = 8000
-                    } else {
-                        log(chalk.black.bgYellowBright(`[500] WhatsApp error (attempt ${global._consecutive500Count}/3). Retrying without clearing session...`), 'white')
-                        waitMs = 10000
-                    }
-                } else if (statusCode === 409 || statusCode === 440 || isConflict401) {
-                    // 409/440 means another client took over the session — not a logout.
-                    showConnectionClosedLog = false
-                    global._conflictCount = (global._conflictCount || 0) + 1
-                    const now = Date.now()
-                    const lastLogTime = global._lastConflictLogTime || 0
-                    const SUPPRESS_WINDOW = 3 * 60 * 1000 // 3 minutes
-                    const shouldLog = (now - lastLogTime) > SUPPRESS_WINDOW
-                    
-                    if (global._conflictCount >= 10) {
-                        waitMs = 300000
-                        if (shouldLog) {
-                            log(`[ CONFLICT ] Persistent device conflict (${statusCode} × ${global._conflictCount}). Waiting 5 minutes; close other WhatsApp bot instances.`, 'yellow')
-                            global._lastConflictLogTime = now
-                            global._suppressedConflictCount = 0
-                        } else {
-                            global._suppressedConflictCount++
-                        }
-                        global._conflictCount = 0
-                    } else {
-                        waitMs = Math.min(8000 + (global._conflictCount * 5000), 120000)
-                        
-                        if (shouldLog) {
-                            log(`[ CONFLICT ] WhatsApp session replaced (${statusCode}). Reconnecting in ${waitMs / 1000}s.`, 'yellow')
-                            global._lastConflictLogTime = now
-                            global._suppressedConflictCount = 0
-                            
-                            if (global._conflictSummaryTimer) clearTimeout(global._conflictSummaryTimer)
-                            global._conflictSummaryTimer = setTimeout(() => {
-                                if (global._suppressedConflictCount > 0) {
-                                    log(`[ CONFLICT ] Repeated ${statusCode} conflicts suppressed — ${global._suppressedConflictCount} reconnect attempts.`, 'yellow')
-                                }
-                                global._suppressedConflictCount = 0
-                                global._conflictSummaryTimer = null
-                            }, SUPPRESS_WINDOW)
-                        } else {
-                            global._suppressedConflictCount++
-                        }
-                    }
-                } else {
-                    waitMs = 5000
-                }
-
-                if (showConnectionClosedLog) {
-                    log(`Connection closed (${statusCode}). Reconnecting in ${Math.round(waitMs / 1000)}s...`, 'yellow')
-                }
-                await new Promise(resolve => {
-                    global._reconnectTimer = setTimeout(resolve, waitMs)
-                    global._reconnectTimer.unref?.()
-                })
-                global._reconnectTimer = null
-                if (global._shutdownRequested) {
-                    global.isReconnecting = false
-                    return
-                }
-                global.isReconnecting = false
-                try {
-                    await startTeddyxBot()
-                } catch (error) {
-                    const message = String(error?.message || error || 'unknown startup error')
-                    const authFailure = message.includes('AUTH_STARTUP_VALIDATION_FAILED')
-                    global.botState = 'connecting'
-                    if (authFailure) {
-                        log(`[ AUTH ] Reconnect stopped safely: ${message.replace(/^AUTH_STARTUP_VALIDATION_FAILED:\s*/, '')}`, 'yellow')
-                        log('[ AUTH ] No auth data was cleared. Restore a known-good backup or explicitly re-pair to recover.', 'yellow')
-                    } else {
-                        const retryMs = 30000
-                        log(`[ RECONNECT ] Startup retry failed safely: ${message}`, 'yellow')
-                        log(`[ RECONNECT ] Retrying in ${retryMs / 1000}s...`, 'yellow')
-                        global._reconnectTimer = setTimeout(() => {
-                            global._reconnectTimer = null
-                            void startTeddyxBot().catch(retryError => {
-                                log(`[ RECONNECT ] Retry stopped safely: ${retryError?.message || retryError}`, 'yellow')
-                            })
-                        }, retryMs)
-                        global._reconnectTimer.unref?.()
-                    }
-                }
-            }
-        } else if (connection === 'open') {
-            global.isReconnecting = false
-            global.errorRetryCount = 0
-            global._forbiddenCount = 0   // a good connect clears any 403 streak
-            clearPersistedSessionErrorState()
-            global._consecutive500Count = 0  // Clear the 500 guard on successful connect
-            global._conflictCount = 0
-            
-            if (global._conflictSummaryTimer) {
-                clearTimeout(global._conflictSummaryTimer)
-                global._conflictSummaryTimer = null
-            }
-            if (global._suppressedConflictCount > 0) {
-                log(`[ CONFLICT ] Connection restored successfully.`, 'green')
-                global._suppressedConflictCount = 0
-            }
-            global._lastConflictLogTime = 0
-            
-            global.botState = 'connected'
-            global.teddyLoggedOut = false
-            global.connectedAt = Date.now()
-            // From here on this store's auth is trusted for the Session Server fast path.
-            try {
-                setAuthConnectionVerified(teddyDatabase._db, true)
-            } catch (_) {}
-            // Drop stale replay traffic briefly after reconnect so backlog can't block live commands.
-            replayDrain.markConnectionOpen()
-            global.phoneNumber = null  // Clear so reconnects don't re-request pairing code
-            const botNum = sock.user?.id?.split(':')[0] || 'unknown'
-
-            // ── Owner identity ────────────────────────────────────────────
-            // The paired account is the owner by definition; only claims when no owner exists.
-            try {
-                const pairedPn = String(sock.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '')
-                teddyDatabase.setRuntimeOwnerName(sock.user?.name || sock.user?.verifiedName || '')
-
-                if (pairedPn) {
-                    const owners = teddyDatabase.getOwners()
-                    if (!owners.length) {
-                        teddyDatabase.setOwners([pairedPn], 'auto')
-                        log(`[ OWNER ] Claimed ${maskNumber(pairedPn)} from the paired account.`, 'green')
-                    } else if (!owners.includes(pairedPn)) {
-                        log(`[ OWNER ] Paired as ${maskNumber(pairedPn)} but owner is ${owners.map((o) => maskNumber(o)).join(', ')} `
-                          + `(set: ${teddyDatabase.getOwnerSource() || 'unknown'}). Not changing — `
-                          + `run .setownernumber ${maskNumber(pairedPn)} to update.`, 'yellow')
-                    }
-                }
-            } catch (ownerErr) {
-                log(`[ OWNER ] Could not resolve owner from the session: ${ownerErr.message}`, 'yellow')
-            }
-
-            // If the real number disagrees with what keyed the remote store, mirrored rows go to the wrong partition.
-            try {
-                const remoteOn = !!(process.env.DATABASE_URL || process.env.MONGODB_URI || process.env.MONGO_URL)
-                const src = global.__BOT_ID_SOURCE__
-                if (remoteOn && src) {
-                    const pairedPn = String(sock.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '')
-                    const configured = String(src).split('@')[0].split(':')[0].replace(/\D/g, '')
-                    if (pairedPn && configured && pairedPn !== configured) {
-                        log(`[ BOT ID ] PN is ${maskNumber(configured)} but this session is paired as ${maskNumber(pairedPn)}. `
-                          + `Remote data is stored under "${maskBotId(pgAdapter.buildBotId(src))}". `
-                          + `Set PN=${maskNumber(pairedPn)} in .env if that is wrong.`, 'yellow')
-                    }
-                }
-            } catch (_) {}
-
-            await tryMigrateFileAuth('connection-open')
-            const cmdCount = handler.getCommandCount ? handler.getCommandCount() : '?'
-            const aliasCount = handler.getAliasCount ? handler.getAliasCount() : 0
-            const newsletters = ["120363421104812135@newsletter"];
-            const groupInvites = ["GZo9vTv9gEoLav4sIfs8zu", "FEds1H28ARD3tboVdMaH7O", ""];
-            global.newsletters = newsletters;
-            global.groupInvites = groupInvites;
-
-            // Resolve the startup join result before printing the report.
-            let groupJoinLabel = 'Failed'
-groupJoinStatus = 'warning'
-
-if (groupInvites.length > 0) {
-    const joinResults = await Promise.allSettled(
-        groupInvites.map(inv => sock.groupAcceptInvite(inv))
-    )
-
-    const hasSuccess = joinResults.some(
-        result => result.status === 'fulfilled'
-    )
-
-    const errors = joinResults
-        .filter(result => result.status === 'rejected')
-        .map(result =>
-            String(
-                result.reason?.message ||
-                result.reason ||
-                'failed'
-            ).toLowerCase()
-        )
-
-    const alreadyJoined = errors.some(error =>
-        error.includes('already') ||
-        error.includes('conflict')
-    )
-
-    if (hasSuccess) {
-        groupJoinLabel = 'Connected'
-        groupJoinStatus = 'connected'
-    } else if (alreadyJoined) {
-        groupJoinLabel = 'Joined already'
-        groupJoinStatus = 'connected'
-    } else {
-        groupJoinLabel = 'Failed'
-        groupJoinStatus = 'warning'
-    }
-}
-           
-            if (!global.startupReportPrinted) {
-                const isUpdate = process.env.TEDDY_IS_UPDATE === 'true';
-                if (isUpdate) {
-                    log('[ SYSTEM ] Bot respawned successfully after update.', 'green');
-                    global.startupReportPrinted = true;
-                } else {
-                    const databaseHealth = teddyDatabase.getDatabaseHealth()
-                    const authStats = getSQLiteAuthStats(teddyDatabase._db)
-                    const postgres = pgAdapter.getStatus()
-                    const mongo = mongoAdapter.getStatus()
-                    const mode = teddyDatabase.getBotMode?.() || 'public'
-                    const diskReport = diskManager?.getStatus?.() || {}
-                    const toggles = getStartupToggleState()
-                    const owner = Array.isArray(teddyDatabase.getOwnerNames())
-                        ? teddyDatabase.getOwnerNames()[0]
-                        : (teddyDatabase.getOwnerNames() || 'configured')
-                    const startupSeconds = ((Date.now() - global.startupStartedAt) / 1000).toFixed(2)
-
-                    const _startupData = ({
-                        version: teddyDatabase.VERSION,
-                        platform: os.platform(),
-                        nodeVersion: process.version,
-                        prefix: teddyDatabase.getBotSetting('prefix') === '' ? 'none' : (teddyDatabase.getBotSetting('prefix') || '.'),
-                        mode,
-                        owner,
-                        commandCount: cmdCount,
-                        aliasCount,
-                        startupTime: `${startupSeconds}s`,
-                        sqliteLabel: databaseHealth.ok ? 'ready' : 'degraded',
-                        sqliteStatus: databaseHealth.ok ? 'ready' : 'warning',
-                        sqliteDriver: databaseHealth.driver || 'unknown',
-                        schemaVersion: databaseHealth.schemaVersion,
-                        integrityLabel: databaseHealth.lastIntegrityCheck?.ok === false
-                            ? 'failed'
-                            : 'passed',
-                        integrityStatus: databaseHealth.lastIntegrityCheck?.ok === false
-                            ? 'failed'
-                            : 'passed',
-                        postgres,
-                        mongo,
-                        toggles,
-                        diskManagerLabel: diskReport.low ? 'low storage' : 'active',
-                        diskManagerStatus: diskReport.low ? 'warning' : 'active',
-                        sessionLabel: authStats.verified ? 'verified' : 'active',
-                        sessionStatus: authStats.verified ? 'ready' : 'warning',
-                        authSource: authState.source === 'sqlite' ? 'SQLite' : 'file auth',
-                        sessionServerLabel: sessionServer.isTokenModeActive()
-                            ? (sessionServer.isAuthenticated() ? 'connected' : 'Session ID set')
-                            : 'not set',
-                        sessionServerStatus: sessionServer.isTokenModeActive() ? 'connected' : 'off',
-                        signalKeysLabel: `${authStats.totalKeys || 0} key rows`,
-                        signalKeysStatus: authStats.verified ? 'ready' : 'warning',
-                        whatsappLabel: 'connected',
-                        whatsappStatus: 'connected',
-                        accountLabel: `+${String(botNum).slice(0, 3)}******${String(botNum).slice(-3)}`,
-                        accountStatus: 'connected',
-                        groupJoinLabel,
-                        groupJoinStatus,
-                        databaseInfo: getExternalDatabaseStatus(),
-                    })
-                    // Rainbow console theme — always this style, no theme switching.
-                    printStartupReport(_startupData)
-                    global.startupReportPrinted = true
-                }
-            }
-            if (!global.welcomeSent) {
-                global.welcomeSent = true
-                await sendWelcomeMessage(sock)
-            }
-            handler.initializeAntiCall(sock)
-
-            // Scheduled website pinger (.pinger): attach socket, load persisted targets.
-            require('./utils/pinger').onBotConnected(sock)
-
-            // Notes reminders (.mynotes remind / .note-remind): attach socket for reminder DMs.
-            require('./utils/notes').onBotConnected(sock)
-
-            // ── Auto-follow newsletters (non-blocking) ──
-            setImmediate(async () => {
-                await Promise.allSettled(
-                    newsletters.filter(Boolean).map(n =>
-                        sock.newsletterFollow(n)
-                            .catch(e => {
-                                if (!e.message?.includes('already') && !e.message?.includes('conflict') && !e.message?.includes('unexpected')) {
-                                    log(`🚫 Newsletter follow failed: ${e.message}`, 'red');
-                                }
-                            })
-                    )
-                );
-            });
-
-            // Apply always-online heartbeat if enabled
-            try {
-                const aolMod = require('./commands/owner/alwaysonline')
-                const aolSettings = aolMod.loadSettings()
-                if (aolSettings.enabled) {
-                    aolMod.startHeartbeat(sock)
-                }
-            } catch (_) {}
-        }
-    })
-
-    // ── Message Handler ────────────────────────────────────────────────────────
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        // Baileys can deliver live messages as `notify`; some reconnect/replay paths
-        // surface recent messages as `append`. Process both, while the age/replay
-        // guards below prevent old history from triggering commands.
-        if (type !== 'notify' && type !== 'append') return
-
-        console.log(`[MESSAGES] upsert type=${type} count=${Array.isArray(messages) ? messages.length : 0}`)
-
-        // Cache the untouched messages.upsert payload BEFORE any other handler
-        // unwraps or mutates msg.message. .vv/.vv2 later resolves contextInfo.stanzaId
-        // against this exact original message and key for downloadMediaMessage().
-        // The handler-level cache alone can miss messages when another pipeline
-        // normalizes the message before handler.handleMessage() is called.
+        // Anti-delete / anti-edit / anti-call listeners.
+        //
+        // handler.js builds a single `messages.update` listener that routes
+        // REVOKE -> antidelete.handleDelete and MESSAGE_EDIT -> antiedit, plus a
+        // `call` listener. It was exported but never invoked from anywhere, so
+        // none of those three ever fired: `.antidelete on` replied success and
+        // deleted messages were never recovered.
+        //
+        // Wired here, immediately after the socket exists and before any
+        // connection is awaited, so the listeners are attached for the whole
+        // session. `handler` is required above; this is the only socket
+        // creation site, so it cannot double-register.
         try {
-            const voCache = global.viewOnceCache || (global.viewOnceCache = new Map())
-            for (const original of messages || []) {
-                const originalId = original?.key?.id
-                if (!originalId || !original?.message) continue
-                voCache.set(String(originalId), original)
+            if (typeof handler.initializeAntiCall === 'function') {
+                handler.initializeAntiCall(sock)
+            } else {
+                log('[ ANTI ] initializeAntiCall missing from handler.js — anti features are OFF', 'yellow')
             }
-            while (voCache.size > 500) {
-                voCache.delete(voCache.keys().next().value)
+        } catch (error) {
+            log(`[ ANTI ] failed to attach anti listeners: ${error.message}`, 'red')
+        }
+
+        // AutoBio re-arms its rotation timer from persisted state. Wired here
+        // for the same reason as the anti listeners: this is the one boot path
+        // that is proven to run. It is a no-op when AutoBio is disabled.
+        try {
+            const autoBio = require('./commands/owner/bio')
+            if (typeof autoBio.initializeAutoBio === 'function') {
+                autoBio.initializeAutoBio(sock)
             }
-        } catch (cacheError) {
-            console.error('[VIEWONCE RAW CACHE ERROR]', cacheError?.message || cacheError)
+        } catch (error) {
+            log(`[ AUTOBIO ] failed to re-arm: ${error.message}`, 'red')
         }
 
-        messages = messages.filter((msg) => !replayDrain.isReplayMessage(msg))
-        if (messages.length === 0) return
-
-        // ── Status Handler ─────────────────────────────────────────────────────
-        const { loadSettings, pickEmoji } = require('./database')
-        const { handleAutoDownloadStatus } = require('./commands/owner/autodownloadstatus')
-
-        // ── Reaction queue: one at a time, properly spaced ──
-        if (!global._sReactQueue) {
-            global._sReactQueue = []
-            global._sReactQueueRunning = false
+        // Reminders and the URL pinger each ship an `onBotConnected` hook that
+        // nothing ever called, so neither scheduler ever started: reminders
+        // were saved but never delivered, and ping targets were stored but
+        // never checked. Both are idempotent and no-ops when the feature has
+        // no data, so they are safe to call on every connect.
+        for (const [name, path] of [
+            ['NOTES', './utils/notes'],
+            ['PINGER', './utils/pinger'],
+        ]) {
+            try {
+                const mod = require(path)
+                if (typeof mod.onBotConnected === 'function') {
+                    mod.onBotConnected(sock)
+                }
+            } catch (error) {
+                log(`[ ${name} ] failed to start: ${error.message}`, 'red')
+            }
         }
 
-        // Viewed-status dedup (Falcon-style): status message ID alone,
-        // LRU max 2000. Never dedup by participant — it changes between
-        // LID and phone number and re-views the same status every minute.
-        if (!global._viewedStatusIds) global._viewedStatusIds = new Map()
+        const cacheContacts = (updates) => {
+            for (const contact of Array.isArray(updates) ? updates : [updates]) {
+                if (!contact || typeof contact !== 'object') continue
+                const identifiers = [contact.id, contact.lid, contact.phoneNumber].filter(Boolean)
+                if (!identifiers.length) continue
+                const previous = identifiers.map(id => sock.botContacts.get(id)).find(Boolean) || {}
+                const merged = { ...previous, ...contact }
+                const aliases = new Set([...identifiers, merged.id, merged.lid, merged.phoneNumber].filter(Boolean))
+                for (const alias of aliases) sock.botContacts.set(alias, merged)
+            }
+            while (sock.botContacts.size > 12000) {
+                sock.botContacts.delete(sock.botContacts.keys().next().value)
+            }
+        }
+        sock.ev.on('contacts.upsert', cacheContacts)
+        sock.ev.on('contacts.update', cacheContacts)
 
-        function enqueueStatusReact(job) {
-            global._sReactQueue.push(job)
-            if (!global._sReactQueueRunning) runStatusReactQueue()
+        try { require('./utils/stealthMode').applyToSocket(sock) } catch (_) {}
+
+        sock.ev.on('creds.update', onCredsUpdate)
+
+        // ── Teddy pairing: request a code 3 s after the socket exists ──────
+        const isRegistered = state.creds?.registered === true
+        if (usePairingCode && loginMethod === 'number' && !isRegistered) {
+            if (isMobileApi) {
+                throw new Error('Cannot use pairing code with mobile api')
+            }
+            let phoneNumber
+            if (process.env.PAIRING_NUMBER) {
+                phoneNumber = process.env.PAIRING_NUMBER
+            } else if (global.phoneNumber) {
+                // Already answered in the login menu. Asking again was the duplicate
+                // "Please type your WhatsApp number" prompt in the screenshot.
+                phoneNumber = global.phoneNumber
+            } else if (teddyPhonePrompt.isOpen()) {
+                phoneNumber = await askForTeddyPhoneNumber(
+                    chalk.bgBlack(
+                        chalk.greenBright(
+                            'Please type your WhatsApp number 😍\nFormat: 923001234567 (without + or spaces) : ',
+                        ),
+                    ),
+                )
+            } else {
+                phoneNumber = teddyFallbackNumber()
+                teddyAuth.printLog('info', 'Using default phone number: ' + phoneNumber)
+            }
+            phoneNumber = String(phoneNumber || '').replace(/[^0-9]/g, '')
+            const validNumber = parsePhoneNumber
+                ? (() => { try { return parsePhoneNumber('+' + phoneNumber).valid } catch (_) { return false } })()
+                : /^[1-9]\d{7,14}$/.test(phoneNumber)
+            if (!validNumber) {
+                teddyAuth.printLog('error', 'Invalid phone number format')
+                teddyPhonePrompt.close()
+                process.exit(1)
+            }
+            setTimeout(() => generatePairingCode(sock, phoneNumber), 3000)
+        } else if (isRegistered) {
+            teddyPhonePrompt.close()
+        } else {
+            teddyAuth.printLog('warning', 'Waiting for connection to establish...')
+            teddyPhonePrompt.close()
         }
 
-        async function runStatusReactQueue() {
-            global._sReactQueueRunning = true
-            while (global._sReactQueue.length) {
-                const { sock, emoji, reactKey, normPart } = global._sReactQueue.shift()
+        attachTeddyConnectionHandler(sock, state)
+
+        const groupStatusMemberCache = { members: null, expiresAt: 0, pending: null }
+        const GROUP_STATUS_MEMBER_CACHE_MS = 5 * 60 * 1000
+        const statusMemberJidKeys = (value) => {
+            if (typeof value !== 'string' || !value) return []
+            const raw = value.replace(/:\d+(?=@)/, '').toLowerCase()
+            const normalized = normalizeJidWithLid(value)
+            return [...new Set([raw, typeof normalized === 'string' ? normalized.replace(/:\d+(?=@)/, '').toLowerCase() : ''].filter(Boolean))]
+        }
+        const getGroupStatusMembers = async () => {
+            const now = Date.now()
+            if (groupStatusMemberCache.members && now < groupStatusMemberCache.expiresAt) {
+                return groupStatusMemberCache.members
+            }
+            if (groupStatusMemberCache.pending) return groupStatusMemberCache.pending
+            if (typeof sock.groupFetchAllParticipating !== 'function') return null
+
+            groupStatusMemberCache.pending = (async () => {
                 try {
-                    await sock.sendMessage('status@broadcast', {
-                        react: { text: emoji, key: reactKey }
-                    }, { statusJidList: [normPart] })
-                } catch (e) {
-                    log(`[ STATUS ] Auto-react FAILED for ${reactKey?.id || '?'}: ${e.message}`, 'red')
+                    const groups = await sock.groupFetchAllParticipating()
+                    const members = new Set()
+                    for (const group of Object.values(groups || {})) {
+                        for (const participant of group?.participants || []) {
+                            const identities = typeof participant === 'string'
+                                ? [participant]
+                                : [participant?.id, participant?.lid, participant?.userJid, participant?.phoneNumber, participant?.pn]
+                            for (const identity of identities) {
+                                for (const key of statusMemberJidKeys(identity)) members.add(key)
+                            }
+                        }
+                    }
+                    groupStatusMemberCache.members = members
+                    groupStatusMemberCache.expiresAt = Date.now() + GROUP_STATUS_MEMBER_CACHE_MS
+                    return members
+                } catch (_) {
+                    return groupStatusMemberCache.members
+                } finally {
+                    groupStatusMemberCache.pending = null
                 }
-                // space out reactions — 2.5–4s between each, not concurrent
-                await new Promise(r => setTimeout(r, 2500 + Math.floor(Math.random() * 1500)))
-            }
-            global._sReactQueueRunning = false
+            })()
+            return groupStatusMemberCache.pending
+        }
+        const isGroupMemberStatus = async (msg) => {
+            const members = await getGroupStatusMembers()
+            if (!members) return false
+            const key = msg?.key || {}
+            const identities = [key.participantPn, key.participantAlt, key.participant, key.remoteJidAlt, key.remotePn]
+            return identities.some(identity => statusMemberJidKeys(identity).some(value => members.has(value)))
         }
 
-        for (const msg of messages) {
-            if (!msg.message || !msg.key?.id) continue
-            const from = msg.key.remoteJid
+        sock.ev.on('messages.upsert', async ({ messages, type }) => {
+            // Status broadcasts can arrive as notify or append. Handle both for
+            // status automations, but only route live notify messages to commands.
+            if (type !== 'notify' && type !== 'append') {
+                // If WhatsApp ever hands us statuses under another batch type, that
+                // fact alone explains a silent auto-view failure.
+                try {
+                    const anyStatus = (Array.isArray(messages) ? messages : []).some(m => m?.key?.remoteJid === 'status@broadcast')
+                    if (anyStatus) {
+                        require('./utils/statusDebug').decision('batch', 'ignored', `unsupported-type=${type}`, `messages=${messages.length}`)
+                    }
+                } catch (_) {}
+                return
+            }
+            const rawBatchSize = Array.isArray(messages) ? messages.length : 0
+            messages = (Array.isArray(messages) ? messages : [])
+                .filter((msg) => !replayDrain.isReplayMessage(msg))
+            if (messages.length === 0) return
+            // Full status trace: every status that reaches the bot is described,
+            // including the ones the automation later drops.
+            try {
+                statusDebug.batch(type, messages)
+                if (rawBatchSize !== messages.length) {
+                    statusDebug.decision('batch', 'filtered', 'replay-drain', `${rawBatchSize - messages.length} replayed message(s) removed`)
+                }
+            } catch (_) {}
 
-            // Only process status@broadcast, skip own messages
-            if (from !== 'status@broadcast' || msg.key.fromMe) continue
+            const {
+                loadSettings,
+                pickEmoji,
+                shouldAutoViewStatus,
+                shouldAutoReactStatus,
+                getStatusParticipantJid,
+                getStatusParticipantJids,
+                uniqueStatusJids,
+            } = require('./database')
+            const { handleAutoDownloadStatus } = require('./commands/owner/autodownloadstatus')
+            const statusDebug = require('./utils/statusDebug')
 
-            // Skip protocol/system messages — not real statuses
-            if (msg.message?.protocolMessage) continue
-            if (msg.messageStubType) continue
-
-            const rawPart  = msg.key.participant
-
-            // participant may be a @lid JID; normalizeJidWithLid would fabricate a non-existent phone JID.
-            const receiptPart = rawPart || msg.key.participantAlt || null
-            const normPart = rawPart ? normalizeJidWithLid(rawPart) : (msg.key.participantAlt || null)
-
-            // Skip if the status came from the bot itself (phone JID or LID).
-            const partBare = receiptPart ? String(receiptPart).split(':')[0].split('@')[0] : null
-            const myBares = [sock.user?.id, sock.user?.lid]
-                .filter(Boolean)
-                .map((id) => String(id).split(':')[0].split('@')[0])
-            if (partBare && myBares.includes(partBare)) continue
-
-            // Store status for .getsw command
-            if (normPart && msg.message) {
-                if (!global.statusStore) global.statusStore = new Map()
-                const existing = global.statusStore.get(normPart) || []
-                existing.push(msg)
-                if (existing.length > 20) existing.shift()
-                global.statusStore.set(normPart, existing)
+            if (!global._sReactQueue) {
+                global._sReactQueue = []
+                global._sReactQueueRunning = false
             }
 
-            // Auto-download status before anti-delete storage
-            try {
-                await handleAutoDownloadStatus(sock, msg.key, msg.message)
-            } catch (_) {}
+            // Queue an automatic status reaction job.
+            function enqueueStatusReact(job) {
+                if (global._sReactQueue.length >= 100) global._sReactQueue.shift()
+                global._sReactQueue.push(job)
+                if (!global._sReactQueueRunning) runStatusReactQueue()
+            }
 
-            // Store status for antideletestatus (recover deleted statuses)
-            try {
-                const antideletestatus = require('./commands/owner/antideletestatus')
-                if (antideletestatus?.storeStatusMessage) antideletestatus.storeStatusMessage(msg)
-            } catch (_) {}
-
-            try {
-                const s = loadSettings()
-
-                // Auto View (Falcon-style): VIEW ONLY, no react here.
-                // Dedup FIRST by status ID alone — never by participant.
-                // Fire-and-forget: viewing must never block command
-                // handling. readMessages alone dispatches the right
-                // receipt type for status@broadcast keys.
-                if (s.enabled && receiptPart && !global._viewedStatusIds.has(msg.key.id)) {
-                    global._viewedStatusIds.set(msg.key.id, Date.now())
-                    if (global._viewedStatusIds.size > 2000) {
-                        global._viewedStatusIds.delete(global._viewedStatusIds.keys().next().value)
+            // Process queued automatic status reactions.
+            async function runStatusReactQueue() {
+                global._sReactQueueRunning = true
+                try {
+                    while (global._sReactQueue.length) {
+                        const { sock: jobSock, emoji, reactKey, statusJidList } = global._sReactQueue.shift()
+                        // Use the live socket: after a reconnect the queued job's socket is dead.
+                        const activeSock = global.currentSock || jobSock
+                        try {
+                            try {
+                                statusDebug.decision('react', 'sending', null, `emoji=${emoji} id=${reactKey?.id} to=${statusDebug.shortJid(reactKey?.participant)} audience=${(statusJidList || []).length}`)
+                            } catch (_) {}
+                            await activeSock.sendMessage('status@broadcast', {
+                                react: { text: emoji, key: reactKey }
+                            }, { statusJidList })
+                            try { statusDebug.decision('react', 'sent', null, `id=${reactKey?.id}`) } catch (_) {}
+                        } catch (e) {
+                            log(`[ STATUS ] Auto-react FAILED for ${reactKey?.id || '?'}: ${e.message}`, 'red')
+                            try { statusDebug.decision('react', 'failed', 'send-error', e.message) } catch (_) {}
+                        }
+                        await new Promise(r => setTimeout(r, 2500 + Math.floor(Math.random() * 1500)))
                     }
-                    const readKey = {
-                        remoteJid: 'status@broadcast',
-                        id: msg.key.id,
-                        participant: receiptPart,
-                        fromMe: false,
+                } finally {
+                    global._sReactQueueRunning = false
+                }
+            }
+
+            for (const msg of messages) {
+                if (!msg.message || !msg.key?.id) {
+                    // A status with no decrypted body is exactly what a failing
+                    // business-account status looks like — never drop it silently.
+                    if (msg?.key?.remoteJid === 'status@broadcast') {
+                        try {
+                            statusDebug.trace('no-body', msg, {
+                                why: !msg.message ? 'message body missing (decrypt failed or empty)' : 'missing message id',
+                                messageStubType: msg?.messageStubType ?? null,
+                                ciphertext: !!msg?.messageStubParameters?.length
+                            })
+                            statusDebug.decision('view', 'skipped', 'no-message-body', `id=${msg?.key?.id ?? 'unknown'}`)
+                            statusDebug.decision('react', 'skipped', 'no-message-body', `id=${msg?.key?.id ?? 'unknown'}`)
+                        } catch (_) {}
                     }
-                    Promise.resolve(sock.readMessages([readKey])).catch((viewErr) => {
-                        log(`[ STATUS ] Auto-view FAILED for ${msg.key.id}: ${viewErr.message}`, 'red')
-                    })
+                    continue
+                }
+                const from = msg.key.remoteJid
+
+                if (from !== 'status@broadcast' || msg.key.fromMe) {
+                    // Non-status traffic is only logged when it looks status-ish,
+                    // so the trace stays readable.
+                    if (from === 'status@broadcast' || msg.key?.fromMe) {
+                        try {
+                            statusDebug.trace('skipped-not-a-status', msg, {
+                                why: from !== 'status@broadcast' ? 'remoteJid is not status@broadcast' : 'status posted by this account'
+                            })
+                        } catch (_) {}
+                    }
+                    continue
                 }
 
-                // Auto React — routed through the serialized queue
-                if (s.react && receiptPart) {
-                    if (!global._sReactedIds) global._sReactedIds = new Set()
-                    if (!global._sReactedIds.has(msg.key.id)) {
-                        global._sReactedIds.add(msg.key.id)
-                        if (global._sReactedIds.size > 500) {
-                            global._sReactedIds.delete(global._sReactedIds.values().next().value)
-                        }
+                // Everything from here on is a status someone else posted.
+                try { statusDebug.trace('received', msg) } catch (_) {}
 
-                        enqueueStatusReact({
-                            sock,
-                            emoji: pickEmoji(s) || '💙',
-                            reactKey: {
-                                remoteJid:   'status@broadcast',
-                                id:          msg.key.id,
-                                participant: receiptPart,
-                                fromMe:      false,
-                            },
-                            normPart: receiptPart,
-                        })
+                if (msg.message?.protocolMessage) {
+                    try { statusDebug.decision('view', 'skipped', 'protocol-message', msg.message.protocolMessage?.type ?? 'unknown') } catch (_) {}
+                    try { statusDebug.decision('react', 'skipped', 'protocol-message') } catch (_) {}
+                    continue
+                }
+                if (msg.messageStubType) {
+                    try { statusDebug.decision('view', 'skipped', 'stub-message', `stubType=${msg.messageStubType}`) } catch (_) {}
+                    try { statusDebug.decision('react', 'skipped', 'stub-message') } catch (_) {}
+                    continue
+                }
+
+                // Live notify statuses are always fresh. Appended ones may be replayed
+                // history, so only treat them as fresh when they are under 2 minutes old.
+                const rawStatusTs = msg.messageTimestamp
+                const statusTsSec = rawStatusTs == null ? 0 : Number(
+                    typeof rawStatusTs === 'object' && typeof rawStatusTs.toNumber === 'function'
+                        ? rawStatusTs.toNumber()
+                        : rawStatusTs
+                )
+                const statusAgeMs = statusTsSec > 0 ? Date.now() - statusTsSec * 1000 : null
+                const statusIsFresh = type === 'notify' ||
+                    (statusAgeMs !== null && statusAgeMs < 2 * 60 * 1000)
+                try {
+                    statusDebug.decision(
+                        'freshness',
+                        statusIsFresh ? 'fresh' : 'stale',
+                        type === 'notify' ? 'live-notify' : (statusAgeMs === null ? 'no-timestamp' : 'append-age-gate'),
+                        `batchType=${type} ageMs=${statusAgeMs === null ? 'n/a' : statusAgeMs} limitMs=120000`
+                    )
+                } catch (_) {}
+
+                // Keep the incoming sender JID first, then collect every Baileys
+                // PN/LID alias. normalizeJidWithLid maps known @lid values to PN and
+                // intentionally leaves unmapped LIDs as @lid (never fake phone JIDs).
+                const statusParticipants = uniqueStatusJids([
+                    msg.key.participant,
+                    msg.key.participantAlt,
+                    msg.key.participantPn,
+                    msg.key.senderRemoteJidAlt,
+                    msg.key.senderPn,
+                    msg.key.remoteJidAlt,
+                    msg.key.remotePn,
+                    getStatusParticipantJids(msg.key),
+                ])
+                const receiptPart = msg.key.participant || getStatusParticipantJid(msg.key)
+                const normalizedStatusParticipants = uniqueStatusJids([
+                    statusParticipants,
+                    statusParticipants.map(normalizeJidWithLid),
+                ])
+                try {
+                    statusDebug.settings({
+                        candidates: statusParticipants.map(statusDebug.shortJid),
+                        normalized: normalizedStatusParticipants.map(statusDebug.shortJid),
+                        receiptPart: statusDebug.shortJid(receiptPart),
+                        receiptPartRaw: receiptPart || null,
+                        receiptPartDomain: String(receiptPart || '').split('@')[1] || 'none'
+                    })
+                } catch (_) {}
+                const normPart = receiptPart ? normalizeJidWithLid(receiptPart) : null
+
+                // Compare every alias so the bot never auto-views/reacts to its own
+                // status just because WhatsApp supplied the account as PN on one field
+                // and LID on another.
+                const senderBares = statusParticipants
+                    .map((jid) => String(jid).split(':')[0].split('@')[0])
+                const myBares = uniqueStatusJids([
+                    sock.user?.id,
+                    sock.user?.lid,
+                    sock.user?.id ? normalizeJidWithLid(sock.user.id) : null,
+                    sock.user?.lid ? normalizeJidWithLid(sock.user.lid) : null,
+                ]).map((id) => String(id).split(':')[0].split('@')[0]).filter(Boolean)
+                const allSenderBares = uniqueStatusJids([
+                    statusParticipants,
+                    normalizedStatusParticipants,
+                ]).map((jid) => String(jid).split(':')[0].split('@')[0]).filter(Boolean)
+                if (allSenderBares.some((bare) => myBares.includes(bare))) {
+                    try {
+                        statusDebug.decision('view', 'skipped', 'own-status', `senderBares=${JSON.stringify(allSenderBares)} myBares=${JSON.stringify(myBares)}`)
+                        statusDebug.decision('react', 'skipped', 'own-status')
+                    } catch (_) {}
+                    continue
+                }
+
+                if (normPart && msg.message) {
+                    if (!global.statusStore) global.statusStore = new Map()
+                    const existing = global.statusStore.get(normPart) || []
+                    existing.push(msg)
+                    if (existing.length > 20) existing.shift()
+                    global.statusStore.set(normPart, existing)
+                }
+
+                try {
+                    await handleAutoDownloadStatus(sock, {
+                        ...msg.key,
+                        pushName: msg.pushName || msg.key.pushName || '',
+                    }, msg.message)
+                } catch (_) {}
+
+                try {
+                    const antideletestatus = require('./commands/owner/antideletestatus')
+                    if (antideletestatus?.storeStatusMessage) antideletestatus.storeStatusMessage(msg)
+                } catch (_) {}
+
+                try {
+                    const s = loadSettings()
+                    // Global status viewing must not depend on a group-member
+                    // lookup. Only fetch group membership when a group-only
+                    // automation actually needs it, and fail closed for that
+                    // optional group-only path without disabling global viewing.
+                    let fromGroupMember = false
+                    if (s.groupView || s.groupReact) {
+                        try {
+                            fromGroupMember = await isGroupMemberStatus(msg)
+                        } catch (_) {}
                     }
+                    const shouldView = shouldAutoViewStatus(s, fromGroupMember)
+                    const shouldReact = shouldAutoReactStatus(s, fromGroupMember)
+                    try {
+                        statusDebug.settings({
+                            enabled: !!s.enabled,
+                            react: !!s.react,
+                            emoji: s.emoji || null,
+                            groupView: !!s.groupView,
+                            groupReact: !!s.groupReact,
+                            groupEmoji: s.groupEmoji || null,
+                            stealth: require('./utils/stealthMode').isEnabled(),
+                            fromGroupMember,
+                            shouldView,
+                            shouldReact,
+                            alreadyViewed: !!(global._sViewedIds && global._sViewedIds.has(msg.key.id)),
+                            alreadyReacted: !!(global._sReactedIds && global._sReactedIds.has(msg.key.id))
+                        })
+                    } catch (_) {}
+                    if (BOOT_DEBUG) {
+                        log(`[ STATUS ] ${msg.key.id} type=${type} fresh=${statusIsFresh} view=${shouldView} react=${shouldReact} group=${fromGroupMember} sender=${receiptPart ? 'ok' : 'missing'}`, 'cyan')
+                    }
+
+                    // Declared here, above every use: this was written below the block
+                    // that assigns it, and `let` is not hoisted - the assignment threw a
+                    // TDZ ReferenceError, which looked like a failed view even though the
+                    // receipt had already gone out, and made every status view twice.
+                    let viewSentThisMessage = false
+                    // View receipt: only for fresh statuses, once per status id.
+                    if (statusIsFresh && shouldView && receiptPart && !require('./utils/stealthMode').isEnabled()) {
+                        if (!global._sViewedIds) global._sViewedIds = new Set()
+                        if (!global._sViewedIds.has(msg.key.id)) {
+                            try {
+                                statusDebug.decision('view', 'sending', null, `jid=status@broadcast participant=${statusDebug.shortJid(receiptPart)} id=${msg.key.id} via=sendReceipt(type=read)`)
+                            } catch (_) {}
+                            global._sViewedIds.add(msg.key.id)
+                            if (global._sViewedIds.size > 500) {
+                                global._sViewedIds.delete(global._sViewedIds.values().next().value)
+                            }
+                            const readKey = {
+                                remoteJid: 'status@broadcast',
+                                id: msg.key.id,
+                                participant: receiptPart,
+                                fromMe: false,
+                            }
+                            await new Promise(r => setTimeout(r, 500 + Math.floor(Math.random() * 500)))
+                            try {
+                                // readMessages() silently downgrades to "read-self" when the
+                                // account's WhatsApp read receipts are OFF, so the poster never
+                                // sees the view. Send the real view receipt directly.
+                                await sock.sendReceipt('status@broadcast', receiptPart, [msg.key.id], 'read')
+                                viewSentThisMessage = true
+                                try { statusDebug.decision('view', 'sent', null, `id=${msg.key.id}`) } catch (_) {}
+                            } catch (receiptErr) {
+                                try {
+                                    statusDebug.decision('view', 'fallback', 'sendReceipt-failed', receiptErr.message)
+                                } catch (_) {}
+                                try {
+                                    await sock.readMessages([readKey])
+                                    viewSentThisMessage = true
+                                    try { statusDebug.decision('view', 'sent', 'readMessages-fallback', `id=${msg.key.id}`) } catch (_) {}
+                                } catch (viewErr) {
+                                    global._sViewedIds.delete(msg.key.id)
+                                    log(`[ STATUS ] Auto-view FAILED for ${msg.key.id}: ${viewErr.message}`, 'red')
+                                    try { statusDebug.decision('view', 'failed', 'readMessages-error', viewErr.message) } catch (_) {}
+                                }
+                            }
+                        }
+                    }
+
+                    if (!(statusIsFresh && shouldView && receiptPart && !require('./utils/stealthMode').isEnabled())) {
+                        try {
+                            const reasons = []
+                            if (!statusIsFresh) reasons.push('not-fresh')
+                            if (!shouldView) reasons.push('view-toggle-off')
+                            if (!receiptPart) reasons.push('no-participant-jid')
+                            if (require('./utils/stealthMode').isEnabled()) reasons.push('stealth-mode')
+                            if (reasons.length === 0 && global._sViewedIds?.has(msg.key.id)) reasons.push('already-viewed')
+                            statusDebug.decision('view', 'skipped', reasons.join('+') || 'unknown', `id=${msg.key.id}`)
+                        } catch (_) {}
+                    } else if (global._sViewedIds && global._sViewedIds.has(msg.key.id) && !viewSentThisMessage) {
+                        try { statusDebug.decision('view', 'skipped', 'already-viewed-earlier', `id=${msg.key.id}`) } catch (_) {}
+                    }
+
+                    // Reaction: same freshness rule, so appended history is never reacted to.
+                    if (!(statusIsFresh && shouldReact && receiptPart)) {
+                        try {
+                            const reasons = []
+                            if (!statusIsFresh) reasons.push('not-fresh')
+                            if (!shouldReact) reasons.push('react-toggle-off')
+                            if (!receiptPart) reasons.push('no-participant-jid')
+                            statusDebug.decision('react', 'skipped', reasons.join('+') || 'unknown', `id=${msg.key.id}`)
+                        } catch (_) {}
+                    }
+                    if (statusIsFresh && shouldReact && receiptPart) {
+                        if (!global._sReactedIds) global._sReactedIds = new Set()
+                        if (!global._sReactedIds.has(msg.key.id)) {
+                            global._sReactedIds.add(msg.key.id)
+                            if (global._sReactedIds.size > 500) {
+                                global._sReactedIds.delete(global._sReactedIds.values().next().value)
+                            }
+
+                            try {
+                                statusDebug.decision('react', 'queued', null, `emoji=${fromGroupMember ? (s.groupEmoji || '🩵') : (pickEmoji(s) || '💙')} id=${msg.key.id} queue=${global._sReactQueue.length}`)
+                            } catch (_) {}
+                            enqueueStatusReact({
+                                sock,
+                                emoji: fromGroupMember ? (s.groupEmoji || '🩵') : (pickEmoji(s) || '💙'),
+                                reactKey: {
+                                    ...msg.key,
+                                    remoteJid:   'status@broadcast',
+                                    id:          msg.key.id,
+                                    participant: receiptPart,
+                                    fromMe:      false,
+                                },
+                                // The status author is the reaction target; do not
+                                // include the bot's own PN/LID in the recipient list.
+                                statusJidList: [
+                                    normalizedStatusParticipants.find((jid) => /@(s\.whatsapp\.net|hosted)$/i.test(jid))
+                                        || normPart
+                                        || receiptPart,
+                                ],
+                            })
+                        }
+                    }
+                } catch (statusErr) {
+                    log(`[ STATUS ] Automation error: ${statusErr.message}`, 'red', true)
+                    try {
+                        statusDebug.decision('automation', 'error', 'exception', `${statusErr.message} | ${String(statusErr.stack || '').split('\n').slice(1, 4).join(' << ')}`)
+                    } catch (_) {}
+                }
+            }
+
+            // append is relevant to status automations only; never dispatch older
+            // appended messages as commands or mark them as freshly received.
+            if (type !== 'notify') return
+
+            for (const msg of messages) {
+                if (!msg.message || !msg.key?.id) continue
+                const from = msg.key.remoteJid
+                if (!from || isSystemJid(from)) continue
+                if (processedMessages.has(msg.key.id)) continue
+
+                const MESSAGE_AGE_LIMIT = 5 * 60 * 1000
+                if (msg.messageTimestamp && (Date.now() - msg.messageTimestamp * 1000) > MESSAGE_AGE_LIMIT) continue
+
+                processedMessages.add(msg.key.id)
+
+                store.storeMessage(from, msg)
+
+                if (msg.message?.ephemeralMessage) {
+                    msg.message = msg.message.ephemeralMessage.message
+                }
+
+                if (msg.message) {
+                    try {
+                        const tz = teddyDatabase.getTimeZone()
+                        const mtype = Object.keys(msg.message)[0] || 'N/A'
+                        const pushname = msg.pushName || 'N/A'
+                        const body = msg.message?.conversation
+                            || msg.message?.extendedTextMessage?.text
+                            || msg.message?.imageMessage?.caption
+                            || msg.message?.videoMessage?.caption
+                            || ''
+                        const isGrp = from.endsWith('@g.us')
+                        let groupName = null
+                        if (isGrp) {
+                            try {
+                                const meta = await handler.getGroupMetadata(sock, from)
+                                groupName = meta?.subject || null
+                            } catch (_) {}
+                        }
+                        const dayz = moment(Date.now()).tz(tz).locale('en').format('dddd')
+                        const timez = moment(Date.now()).tz(tz).locale('en').format('HH:mm:ss z')
+                        const datez = moment(Date.now()).tz(tz).format('DD/MM/YYYY')
+                        lolcatjs.fromString(`┏━━━━━━━━━━━━━『  TEDDY ULTRA 』━━━━━━━━━━━━━─`)
+                        lolcatjs.fromString(`»  Sent Time: ${dayz}, ${timez}`)
+                        lolcatjs.fromString(`»  Date: ${datez}`)
+                        lolcatjs.fromString(`»  Message Type: ${mtype}`)
+                        lolcatjs.fromString(`»  Sender Name: ${pushname}`)
+                        lolcatjs.fromString(`»  Chat ID: ${from.split('@')[0]}`)
+                        if (isGrp && groupName) {
+                            lolcatjs.fromString(`»  Group: ${groupName}`)
+                            lolcatjs.fromString(`»  Group JID: ${from.split('@')[0]}`)
+                        }
+                        if (body) lolcatjs.fromString(`»  Message: ${body}`)
+                        lolcatjs.fromString('┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━─ ⳹\n')
+                    } catch (_) {}
+                }
+
+                require('./commands/owner/autoread').readMessageIfEnabled(sock, msg).catch(() => {})
+
+                handler.handleMessage(sock, msg).catch(err => {
+                    if (!err.message?.includes('rate-overlimit') && !err.message?.includes('not-authorized')) {
+                        log(`Message handler error: ${err.message}`, 'red', true)
+                    }
+                })
+
+            }
+        })
+
+        if (!global.presenceStore) global.presenceStore = {}
+
+        sock.ev.on('presence.update', ({ id, presences }) => {
+            // Web chat UI: drives "online / typing… / last seen" in the header.
+            try { webChatHandle?.handlePresenceUpdate?.(id, presences) } catch (_) {}
+            try {
+                for (const [jid, data] of Object.entries(presences)) {
+                    global.presenceStore[jid] = {
+                        status: data.lastKnownPresence || 'unavailable',
+                        lastSeen: data.lastSeen || null,
+                        updatedAt: Date.now()
+                    }
+                    try {
+                        teddyDatabase.recordRuntimeTelemetry('presence', jid, {
+                            chatId: id,
+                            status: data.lastKnownPresence || 'unavailable',
+                        })
+                    } catch (_) {}
                 }
             } catch (e) {
-                log(`[ STATUS ] Handler error: ${e.message}`, 'red')
+                log(`[Presence] update error: ${e.message}`, 'yellow')
             }
-        }
-        // ── End Status Handler ─────────────────────────────────────────────────
+        })
 
-        // Route commands
-        for (const msg of messages) {
-            if (!msg.message || !msg.key?.id) continue
-            const from = msg.key.remoteJid
-            if (!from || isSystemJid(from)) continue
-            if (processedMessages.has(msg.key.id)) continue
-
-            const MESSAGE_AGE_LIMIT = 5 * 60 * 1000
-            // protobuf Long timestamps are not reliably coercible with `* 1000`
-            // across Baileys versions. Normalize both numeric and Long-like values.
-            const rawTimestamp = msg.messageTimestamp
-            const timestampSeconds = rawTimestamp && typeof rawTimestamp === 'object'
-                ? Number(rawTimestamp.low ?? rawTimestamp.toNumber?.() ?? 0)
-                : Number(rawTimestamp || 0)
-            if (Number.isFinite(timestampSeconds) && timestampSeconds > 0 &&
-                (Date.now() - timestampSeconds * 1000) > MESSAGE_AGE_LIMIT) continue
-
-            processedMessages.add(msg.key.id)
-
-            // Store message (LRU-bounded — utils/messageStore.js)
-            store.storeMessage(from, msg)
-
-            // Unwrap ephemeral/view-once wrappers
-            if (msg.message?.ephemeralMessage) {
-                msg.message = msg.message.ephemeralMessage.message
+        sock.ev.on('group-participants.update', async (update) => {
+            try { await handler.handleGroupUpdate(sock, update) } catch (e) {
+                log(`Group update error: ${e.message}`, 'red', true)
             }
+        })
 
-            // ── TEDDY-XMD-ULTRA Rainbow Message Log ────────────────────────────────────────
-            if (msg.message) {
-                try {
-                    const tz = teddyDatabase.getTimeZone()
-                    const mtype = Object.keys(msg.message)[0] || 'N/A'
-                    const pushname = msg.pushName || 'N/A'
-                    const body = msg.message?.conversation
-                        || msg.message?.extendedTextMessage?.text
-                        || msg.message?.imageMessage?.caption
-                        || msg.message?.videoMessage?.caption
-                        || ''
-                    const isGrp = from.endsWith('@g.us')
-                    // Logging must never wait on a WhatsApp group-metadata request.
-                    // The command handler fetches metadata when it actually needs it.
-                    const groupName = null
-                    const dayz = moment(Date.now()).tz(tz).locale('en').format('dddd')
-                    const timez = moment(Date.now()).tz(tz).locale('en').format('HH:mm:ss z')
-                    const datez = moment(Date.now()).tz(tz).format('DD/MM/YYYY')
-                    lolcatjs.fromString(`┏━━━━━━━━━━━━━『  TEDDY ULTRA 』━━━━━━━━━━━━━─`)
-                    lolcatjs.fromString(`»  Sent Time: ${dayz}, ${timez}`)
-                    lolcatjs.fromString(`»  Date: ${datez}`)
-                    lolcatjs.fromString(`»  Message Type: ${mtype}`)
-                    lolcatjs.fromString(`»  Sender Name: ${pushname}`)
-                    lolcatjs.fromString(`»  Chat ID: ${from.split('@')[0]}`)
-                    if (isGrp && groupName) {
-                        lolcatjs.fromString(`»  Group: ${groupName}`)
-                        lolcatjs.fromString(`»  Group JID: ${from.split('@')[0]}`)
-                    }
-                    if (body) lolcatjs.fromString(`»  Message: ${body}`)
-                    lolcatjs.fromString('┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━─ ⳹\n')
-                } catch (_) {}
-            }
-            // ───────────────────────────────────────────────────────────────────
+        const _newsletterEmojis = ['❤️','💛','👍','💜','😮','🤍','💙'];
+        sock.ev.on('messages.upsert', async (mek) => {
+            try {
+                const msg = mek.messages[0];
+                if (!msg?.message || !msg?.key?.server_id) return;
+                if (!CHANNEL_REACTION_JIDS.includes(msg.key.remoteJid)) return;
+                const emoji = _newsletterEmojis[Math.floor(Math.random() * _newsletterEmojis.length)];
+                await sock.newsletterReactMessage(msg.key.remoteJid, msg.key.server_id.toString(), emoji);
+            } catch {}
+        })
 
-            // Auto-save status: triggered when someone replies to a status
-            setImmediate(() => {
-                try {
-                    const saveStatusMod = require('./commands/owner/savestatus')
-                    saveStatusMod.handleStatusReply(sock, msg).catch(() => {})
-                } catch (_) {}
-            })
 
-            // Auto-read (.autoread): fire-and-forget, never blocks message handling.
-            require('./commands/owner/autoread').readMessageIfEnabled(sock, msg).catch(() => {})
+        global._activeIntervals.push(setInterval(() => {
+            cleanupExpiredSessionQuarantines('scheduled cleanup')
+        }, 6 * 60 * 60 * 1000))
 
-            // Handle command
-            handler.handleMessage(sock, msg).catch(err => {
-                if (!err.message?.includes('rate-overlimit') && !err.message?.includes('not-authorized')) {
-                    log(`Message handler error: ${err.message}`, 'red', true)
-                }
-            })
+        startScheduledCleanups(sock)
 
-            // Note: antilink is handled inside handler.handleMessage via Promise.allSettled
-        }
-    })
-
-    // ── Credentials + Group Events ─────────────────────────────────────────────
-    sock.ev.on('creds.update', async () => {
-        await saveCreds()
-        // Persist to database so session survives restarts without re-login
-        saveSession(credsPath)
-        if (authState.source === 'sqlite') teddyDatabase.markDatabaseDirty('auth-creds')
-        // Wait briefly for Baileys to finish the write before migrating.
-        scheduleCredsUpdateMigration()
-    })
-
-    // ── Presence Tracker ───────────────────────────────────────────────────────
-    if (!global.presenceStore) global.presenceStore = {}
-
-    sock.ev.on('presence.update', ({ id, presences }) => {
-        try { webChatHandle?.handlePresenceUpdate?.(id, presences) } catch (_) {}
-        try {
-            for (const [jid, data] of Object.entries(presences)) {
-                global.presenceStore[jid] = {
-                    status: data.lastKnownPresence || 'unavailable',
-                    lastSeen: data.lastSeen || null,
-                    updatedAt: Date.now()
-                }
-                try {
-                    teddyDatabase.recordRuntimeTelemetry('presence', jid, {
-                        chatId: id,
-                        status: data.lastKnownPresence || 'unavailable',
-                    })
-                } catch (_) {}
-            }
-        } catch (e) {
-            log(`[Presence] update error: ${e.message}`, 'yellow')
-        }
-    })
-
-    sock.ev.on('group-participants.update', async (update) => {
-        try { await handler.handleGroupUpdate(sock, update) } catch (e) {
-            log(`Group update error: ${e.message}`, 'red', true)
-        }
-    })
-
-    // ── Forward status replies sent by the connected account to the owner ───────
-    // Kept separate from the normal incoming-message pipeline because these
-    // replies have key.fromMe=true and may be skipped by ordinary handlers.
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
-        const statusReplyMod = require('./commands/owner/savestatus');
-        for (const msg of messages || []) {
-            if (!msg?.key?.fromMe || !msg?.message) continue;
-            await statusReplyMod.handleOutgoingStatusReply(sock, msg).catch(() => {});
-        }
-    });
-
-    // ── Newsletter Auto-React ───────────────────────────────────────────────────
-    const NEWSLETTERS = [
-        '120363421104812135@newsletter',
-    ];
-    const _newsletterEmojis = ['❤️','💛','👍','💜','😮','🤍','💙'];
-    sock.ev.on('messages.upsert', async (mek) => {
-        try {
-            const msg = mek.messages[0];
-            if (!msg?.message || !msg?.key?.server_id) return;
-            if (!NEWSLETTERS.includes(msg.key.remoteJid)) return;
-            const emoji = _newsletterEmojis[Math.floor(Math.random() * _newsletterEmojis.length)];
-            await sock.newsletterReactMessage(msg.key.remoteJid, msg.key.server_id.toString(), emoji);
-        } catch {}
-    })
-
-    // ── Background Cleanup Intervals ───────────────────────────────────────────
-
-    // Auth key files are live Signal state — never deleted by age; only completed migration quarantines expire.
-    global._activeIntervals.push(setInterval(() => {
-        cleanupExpiredSessionQuarantines('scheduled cleanup')
-    }, 6 * 60 * 60 * 1000))
-
-    // File cleanup — janitor: root junk + temp/ sweep, every 10 minutes
-    startScheduledCleanups(sock)
-
-    return sock
-}
-
-// ─── Session ID Flow (additive) ───────────────────────────────────────────────
-// Activates when a TEDDY-XMD~ Session ID is configured; never overrides verified local SQLite auth unless TEDDY_FORCE_SESSION_BOOTSTRAP=true.
-
-async function connectViaSessionServer({ sessionId, fingerprint, sqliteAuthReady, forceBootstrap, usableFileSession }) {
-    if (!sessionServer.isTeddyHandle(sessionId)) {
-        const problem = sessionServer.describeHandleProblem(sessionId)
-        log(chalk.black.bgYellowBright(`[ERROR]: Invalid Session ID (${problem}).`), 'white')
-        log(chalk.black.bgYellowBright('A Session ID looks like: TEDDY-XMD~ab12cd.'), 'white')
-        await delay(10000)
-        process.exit(1)
-    }
-    // Fast path — verified local auth exists: connect from SQLite, token kept only as recovery backup.
-    if (sqliteAuthReady && !forceBootstrap && isLocallyVerifiedAuth(teddyDatabase._db)) {
-        log('[ SESSION SERVER ] Verified local auth — connecting from SQLite; Session ID kept only as recovery backup.', 'green')
-        // A missing stored fingerprint (fresh/mirror-restored store) is not a Session ID change.
-        const storedFingerprint = getSessionIdFingerprint(teddyDatabase._db)
-        if (fingerprint && storedFingerprint !== fingerprint) {
-            if (storedFingerprint) {
-                log('[ SESSION SERVER ] Session ID changed; keeping the verified local auth (set TEDDY_FORCE_SESSION_BOOTSTRAP=true to replace it).', 'yellow')
-            }
-            rememberSessionIdFingerprint(fingerprint)
-        }
-        await saveLoginMethod('session')
-        await startTeddyxBot()
-        return
-    }
-
-    log('[ SESSION SERVER ] Session ID configured (redacted) — fetching the authoritative session…', 'cyan')
-
-    // Full bootstrap — no usable local auth (or a forced replace): fetch the encrypted session and restore it into SQLite.
-    if (forceBootstrap && sessionExists()) {
-        log('[ SESSION SERVER ] Forced bootstrap — preserving prior file auth first.', 'yellow')
-        try {
-            const oldSessionPath = quarantineCurrentSessionForReplacement()
-            if (oldSessionPath) {
-                log(`[ SESSION ] Previous file auth preserved at ${path.basename(oldSessionPath)}.`, 'yellow')
-            }
-        } catch (error) {
-            log(`[ SESSION SERVER ] Could not quarantine prior file auth: ${error.message}`, 'yellow')
-        }
-    }
-    let attempt = 0
-    while (!global._shutdownRequested) {
-        try {
-            const result = await sessionServer.fetchAndRestoreSnapshot(teddyDatabase._db)
-            log(`[ SESSION SERVER ] ✅ Auth state restored (${result.keyRows} signal key rows). Connecting...`, 'green')
-            teddyDatabase.markDatabaseDirty('session-server-restore')
-            setAuthSource(teddyDatabase._db, 'session-server')
-            setAuthConnectionVerified(teddyDatabase._db, true)
-            rememberSessionIdFingerprint(fingerprint)
-            clearRevokedSessionIdFingerprint()
-            await saveLoginMethod('session')
-            await startTeddyxBot()
-            return
-        } catch (error) {
-            if (error.terminal) {
-                log(`[ SESSION SERVER ] ❌ ${error.code}: ${error.message}`, 'red', true)
-                log('[ SESSION SERVER ] This Session ID can no longer be used. Pair again on the website, update SESSION_ID, and restart.', 'yellow')
-                checkEnvStatus()
-                return
-            }
-            // A missing Session ID is a configuration error — retrying can never succeed.
-            if (/No valid TEDDY-XMD~ Session ID/.test(error.message || '')) {
-                log('[ SESSION SERVER ] ❌ The Session ID is missing from the environment — this is a configuration error, not a network problem.', 'red', true)
-                log('[ SESSION SERVER ] Add SESSION_ID=<TEDDY-XMD~ Session ID> to .env or your host panel, then restart.', 'yellow')
-                checkEnvStatus()
-                return
-            }
-            attempt += 1
-            if ((usableFileSession || (sqliteAuthReady && !forceBootstrap)) && attempt >= 2) {
-                // Server unreachable but local auth exists — never brick the deploy.
-                log(`[ SESSION SERVER ] Unreachable (${error.message}); falling back to the existing local auth${usableFileSession ? ' (file session)' : ' (mirror-restored, unproven)'}.`, 'yellow')
-                await saveLoginMethod('session')
-                await startTeddyxBot()
-                return
-            }
-            const waitSec = Math.min(15 * attempt, 300)
-            log(`[ SESSION SERVER ] Unreachable (${error.message}); retrying in ${waitSec}s...`, 'yellow')
-            await delay(waitSec * 1000)
-        }
+        return sock
+    } catch (err) {
+        teddyAuth.printLog('error', 'Error in startTeddyBot: ' + err.message)
+        teddyPhonePrompt.close()
+        await delay(5000)
+        connectSocket()
     }
 }
 
-// ─── Main Login Flow ──────────────────────────────────────────────────────────
 
+
+// Stable per-bot identifier, so several bots pointed at the same remote database
+// never overwrite each other's rows.
+function buildLocalBotId(source) {
+    const raw = String(source || '').replace(/\D/g, '');
+    if (raw) return `teddy-ultra-main-tk-${raw}`;
+    return 'teddy-ultra-main';
+}
+
+// Bot-id suffix derived from a TEDDY-XMD~ session handle, so two bots sharing one
+// remote database never collide. Returns null when no usable handle is set.
+function botIdSuffixFromSessionId(sessionId) {
+    const raw = String(sessionId || '').trim();
+    if (!raw) return null;
+    try {
+        const { body } = teddyAuth.parseSessionHandle(raw);
+        return body;
+    } catch (_) {
+        return null;
+    }
+}
+
+// Start the bot process and its supporting services.
 async function main() {
     await teddyDatabase.ready
-    // Remote rows are partitioned by bot_id: PN identifies the deployment, or the Session ID's hash when unset.
     const explicitBotIdSource = process.env.PN || process.env.TEDDY_PN ||
         process.env.TEDDY_BOT_ID || process.env.BOT_ID || process.env.OWNER_NUMBER
     const handleBotId = explicitBotIdSource ? null
-        : sessionServer.handleBotIdSuffix(sessionServer.getConfiguredToken())
+        : botIdSuffixFromSessionId(process.env.SESSION_ID)
     let botIdSource
     let configuredBotId
     if (handleBotId) {
@@ -2249,13 +2558,14 @@ async function main() {
         log(`[ BOT ID ] Session ID identity active — bot_id="${maskBotId(configuredBotId)}" (no PN needed).`, 'cyan')
     } else {
         botIdSource = explicitBotIdSource || teddyDatabase.getOwners()?.[0]
-        configuredBotId = pgAdapter.buildBotId(botIdSource)
+        configuredBotId = buildLocalBotId(botIdSource)
     }
     global.__BOT_ID_SOURCE__ = botIdSource || null
-    pgAdapter.setBotId(configuredBotId)
-    mongoAdapter.setBotId(configuredBotId)
+    // Remote backend identity: every row is scoped by this, so two bots sharing
+    // one Postgres/Mongo database never collide.
+    global.__REMOTE_BOT_ID__ = configuredBotId
     if (!botIdSource && (process.env.DATABASE_URL || process.env.MONGODB_URI || process.env.MONGO_URL)) {
-        log('[ BOT ID ] No SESSION_ID set — cloud data (Postgres/Mongo) is saved under the shared name '
+        log('[ BOT ID ] No SESSION_ID set — bot data is saved under the shared name '
           + `"${configuredBotId}".\n`
           + '  • Running only ONE bot on this database? You can ignore this.\n'
           + '  • Running more than one bot on the same database? They will overwrite each other\'s data.\n'
@@ -2264,58 +2574,48 @@ async function main() {
           + '    (Old way still works: PN=<your number> in .env)', 'yellow')
     }
 
-    const [pgStatus, mongoStatus] = await Promise.all([
-        pgAdapter.init(),
-        mongoAdapter.init(),
-    ])
-    if (pgStatus.available) {
-        const restored = await teddyDatabase.restoreFromPostgres()
-        if (restored.restored > 0) {
-            log(`[ PG ] Restored ${restored.restored} missing local database records.`, 'green')
-        }
-    }
-    if (mongoStatus.available) {
-        const restored = await teddyDatabase.restoreFromMongo()
-        if (restored.restored > 0) {
-            log(`[ MONGO ] Restored ${restored.restored} missing local database records.`, 'green')
-        }
-    }
-
-    // Pull first, then push — anything changed while the remote was unreachable gets backfilled. All mirror writes are upserts.
-    if (pgStatus.available || mongoStatus.available) {
-        try {
-            const pushed = teddyDatabase.backfillRemote()
-            if (pushed.pushed > 0) {
-                log(`[ SYNC ] Backfilled ${pushed.pushed} records to the remote mirror.`, 'cyan')
+    // Optional remote mirror. No URL configured means the local no-op adapter and
+    // SQLite stays the only store; otherwise Postgres/Mongo come up here and any
+    // scoped rows are pulled back into SQLite before the socket opens.
+    try {
+        await teddyDatabase.initRemoteStore()
+        const remote = teddyDatabase.getRemoteStatus()
+        if (remote.configured) {
+            if (remote.available) {
+                log(`[ DB ] ${remote.name} mirror connected.`, 'green')
+                const restored = await teddyDatabase.restoreFromRemote()
+                if (restored.restored > 0) {
+                    log(`[ DB ] Restored ${restored.restored} records from the ${remote.name} mirror.`, 'green')
+                }
+            } else {
+                log(`[ DB ] ${remote.name} mirror unavailable (${remote.lastError || 'unknown'}) — continuing on SQLite.`, 'yellow')
             }
-        } catch (e) {
-            log(`[ SYNC ] Backfill skipped: ${e.message}`, 'yellow')
         }
+    } catch (error) {
+        log(`[ DB ] Remote mirror skipped: ${error.message}`, 'yellow')
     }
 
-    // Disaster recovery: if local auth is missing entirely, restore the direct remote auth state first.
-    if (!hasVerifiedSQLiteAuth(teddyDatabase._db) && !hasUsableFileSession()) {
-        const authRecovery = await teddyDatabase.restoreRemoteAuthState()
-        if (authRecovery.restored) {
-            // Mirror-restored keys are unproven — must never shortcut Session Server bootstrap or auto-revoke.
-            setAuthSource(teddyDatabase._db, 'mirror-restore')
-            setAuthConnectionVerified(teddyDatabase._db, false)
-            log(`[ AUTH MIRROR ] Restored ${authRecovery.source} auth state (${authRecovery.keyRows} key rows).`)
-        } else if (authRecovery.error) {
-            log('[ AUTH MIRROR ] Remote auth state was unavailable or invalid.', 'yellow')
-        }
+    // One-time conversion of old Teddy database identity/settings to TEDDY-XMD-ULTRA.
+    // Run after remote restore so legacy mirrored settings cannot overwrite the new owner/branding.
+    if (!teddyDatabase.getBotSetting('teddyBrandingMigrationV1')) {
+        teddyDatabase.setOwners(['254799963583'], 'command')
+        teddyDatabase.setOwnerNames(['Teddy'])
+        teddyDatabase.updateBotSettings({
+            botName: 'TEDDY-XMD-ULTRA',
+            packname: 'TEDDY-XMD-ULTRA',
+            author: 'TEDDY-XMD-ULTRA',
+            stickerAuthor: 'TEDDY-XMD-ULTRA',
+            socialGithub: 'https://github.com/Teddyxmd/TEDDY-XMD',
+            teddyBrandingMigrationV1: true,
+        })
     }
-    if (hasVerifiedSQLiteAuth(teddyDatabase._db)) {
-        if (teddyDatabase.scheduleRemoteAuthMirror('startup')) {
-            log('[ AUTH MIRROR ] External auth state mirror scheduled.', 'cyan')
-        }
-    }
+
+    // No remote auth mirror participates in the connection flow.
 
     await applyPersistedRuntimeSettings()
     if (!handler) handler = require('./handler')
     diskManager.start()
 
-    // Re-read SESSION_ID from .env each time main() runs, so recursive calls after logout see the latest value.
     const _freshSessionID = readSessionIDFromEnv()
     if (_freshSessionID) process.env.SESSION_ID = _freshSessionID
 
@@ -2326,225 +2626,59 @@ async function main() {
 
     cleanupExpiredSessionQuarantines('startup')
 
-    // SESSION_ID is a provisioning/recovery source only — never an unconditional override for verified SQLite auth.
     const envSessionID = process.env.SESSION_ID?.trim() || ''
     const hasValidEnvSessionID = Boolean(
         envSessionID && SESSION_ID_PREFIX_RE.test(envSessionID)
     )
-    const sqliteAuthReady = hasVerifiedSQLiteAuth(teddyDatabase._db)
-    const currentSessionFingerprint = hasValidEnvSessionID
-        ? fingerprintSessionId(envSessionID)
-        : null
-    const storedSessionFingerprints = [
-        getSessionIdFingerprint(teddyDatabase._db),
-    ].filter(Boolean)
-    const revokedSessionFingerprints = [
-        getSessionIdRevokedFingerprint(teddyDatabase._db),
-    ].filter(Boolean)
-    const sameSessionId = Boolean(
-        currentSessionFingerprint && storedSessionFingerprints.includes(currentSessionFingerprint)
-    )
-    const sessionIdChanged = Boolean(
-        currentSessionFingerprint &&
-        storedSessionFingerprints.length > 0 &&
-        !sameSessionId
-    )
-    const sessionIdRevoked = Boolean(
-        currentSessionFingerprint && revokedSessionFingerprints.includes(currentSessionFingerprint)
-    )
-    const usableFileSession = hasUsableFileSession()
+    // ── Teddy: prepareSession() then connectSocket() ───────────────────────
+    //
+    // Teddy has exactly one rule here: valid local credentials win and the session
+    // server is never contacted; otherwise a configured SESSION_ID is downloaded into
+    // ./session/creds.json. No login menu, no fingerprints, no SQLite snapshot, no
+    // remote auth mirror.
+    // Login method first: option 1 sets SESSION_ID, so it has to be resolved before
+    // prepareSession() decides where credentials come from.
+    await resolveLoginMethod()
 
-    log(`[ SESSION_ID ] ${hasValidEnvSessionID ? 'Configured (redacted)' : '(none)'}`, 'cyan')
-
-    // Session ID input diagnostics — presence only, never raw values.
-    {
-        const _ssId = String(process.env.SESSION_ID || '').trim()
-        const _ssValid = sessionServer.isTeddyHandle(_ssId)
-        const _ssFlag = /^(1|true|yes|on)$/i.test(String(process.env.TEDDY_FORCE_SESSION_BOOTSTRAP || ''))
-        if (_ssId) {
-            if (!_ssValid) log('[ SESSION SERVER ] SESSION_ID: INVALID FORMAT (must be TEDDY-XMD~ + 4-20 letters/digits — check quotes/spaces)', 'yellow')
-        } else if (_ssFlag) {
-            log('[ SESSION SERVER ] TEDDY_FORCE_SESSION_BOOTSTRAP is set but no SESSION_ID is configured — the flag has no effect.', 'yellow')
-        } else if (String(process.env.TEDDY_SESSION_SERVER_URL || '').trim()) {
-            log('[ SESSION SERVER ] Server URL set but no SESSION_ID configured.', 'yellow')
-        }
+    const configuredSessionId = String(process.env.SESSION_ID || '').trim()
+    log(`[ SESSION_ID ] ${configuredSessionId ? 'Configured' : '(none)'}`, 'cyan')
+    if (!usePairingCode) {
+        log(`[ LOGIN ] method: ${loginMethod}`, 'cyan')
     }
 
-    if (sessionIdRevoked) {
-        log('[ SESSION_ID ] This session was logged out by WhatsApp. Add a fresh TEDDY-XMD~ Session ID as SESSION_ID, then restart.', 'red', true)
-        checkEnvStatus()
-        return
+    teddyAuth.printLog('info', 'Starting TEDDY MD BOT...')
+    const sessionReady = await prepareSession()
+    // prepareSession() answers "are there usable credentials now?". A session
+    // login that fails — handle rejected, server down, unknown ID — used to fall
+    // straight through to connectSocket() with an empty ./session, which Baileys
+    // opens as an unregistered socket: QR mode nobody can scan, timeouts, and an
+    // endless reconnect loop that looked like a network fault rather than a bad
+    // SESSION_ID. Stop here instead. Pairing logins (number/QR) have no session
+    // yet by definition, so they connect as before.
+    if (loginMethod === 'session' && !sessionReady) {
+        teddyAuth.printLog('error', 'No usable session: SESSION_ID could not be loaded. Not connecting.')
+        teddyAuth.printLog('info', 'Pair again for a new TEDDY-XMD~ ID, or clear SESSION_ID from .env to link a number.')
+        teddyPhonePrompt.close()
+        process.exit(1)
     }
+    await delay(3000)
+    connectSocket().catch((error) => {
+        teddyAuth.printLog('error', 'Fatal error: ' + error.message)
+        teddyPhonePrompt.close()
+        process.exit(1)
+    })
 
-    // A fingerprint mismatch is a warning, not permission to destroy a usable file session; TEDDY_FORCE_SESSION_BOOTSTRAP=true forces a replace.
-    if (sessionServer.isTeddyHandle(envSessionID)) {
-        await connectViaSessionServer({
-            sessionId: envSessionID,
-            fingerprint: currentSessionFingerprint,
-            sqliteAuthReady,
-            forceBootstrap: /^(1|true|yes|on)$/i.test(String(process.env.TEDDY_FORCE_SESSION_BOOTSTRAP || '')),
-            usableFileSession,
-        })
-        checkEnvStatus()
-        return
-    }
-
-    const forceSessionBootstrap = /^(1|true|yes|on)$/i.test(
-        String(process.env.TEDDY_FORCE_SESSION_BOOTSTRAP || '')
-    )
-    const shouldBootstrapFromSessionId = hasValidEnvSessionID && (
-        forceSessionBootstrap ||
-        (!sqliteAuthReady && !usableFileSession)
-    )
-
-    if (shouldBootstrapFromSessionId) {
-        global.SESSION_ID = envSessionID
-        const replacingFileSession =
-            (forceSessionBootstrap && sessionExists()) ||
-            (!usableFileSession && sessionExists())
-
-        if (replacingFileSession) {
-            const reason = forceSessionBootstrap
-                ? 'a forced SESSION_ID bootstrap'
-                : 'an unusable existing file session'
-            log(`[ SESSION_ID ] Applying ${reason} — preserving prior file auth first.`, 'yellow')
-            const oldSessionPath = quarantineCurrentSessionForReplacement()
-            if (oldSessionPath) {
-                log(`[ SESSION ] Previous file auth preserved at ${path.basename(oldSessionPath)}.`, 'yellow')
-            }
-        } else {
-            log('[ SESSION_ID MODE ] No usable local auth found — bootstrapping from SESSION_ID.', 'white')
-        }
-
-        if (!sessionExists()) {
-            log('[ SESSION_ID ] Writing creds.json from SESSION_ID...', 'magenta')
-            await fs.promises.mkdir(sessionDir, { recursive: true })
-            try {
-                await downloadSessionData()
-                if (!hasUsableFileSession()) {
-                    throw new Error('creds.json was not written or is invalid after SESSION_ID bootstrap')
-                }
-                log('[ SESSION_ID ] ✅ Session bootstrap saved successfully.', 'green')
-            } catch (e) {
-                log(`[ SESSION_ID ] ❌ Failed to bootstrap session: ${e.message}`, 'red', true)
-                log('Retrying in 5 seconds...', 'yellow')
-                await delay(5000)
-                return main()
-            }
-        }
-
-        invalidateSQLiteAuth(
-            teddyDatabase._db,
-            forceSessionBootstrap ? 'session-id-forced-bootstrap' : 'session-id-bootstrap'
-        )
-        rememberSessionIdFingerprint(currentSessionFingerprint)
-        clearRevokedSessionIdFingerprint()
-        await saveLoginMethod('session')
-        log('[ SESSION_ID ] Connecting...', 'cyan')
-        await startTeddyxBot()
-        checkEnvStatus()
-        return
-    }
-
-    if (hasValidEnvSessionID && sqliteAuthReady) {
-        if (revokedSessionFingerprints.length > 0 && !sessionIdRevoked) {
-            clearRevokedSessionIdFingerprint()
-        }
-        if (!sameSessionId) {
-            rememberSessionIdFingerprint(currentSessionFingerprint)
-            log('[ AUTH ] Linked the existing verified SQLite auth to the configured SESSION_ID fingerprint.', 'cyan')
-        }
-        log('[ AUTH ] Verified SQLite auth found; SESSION_ID is retained only as a recovery backup.', 'green')
-    } else if (hasValidEnvSessionID && usableFileSession) {
-        // Adopt the usable file session instead of quarantining it if fingerprint metadata is absent.
-        if (!sameSessionId && currentSessionFingerprint) {
-            if (sessionIdChanged) {
-                log('[ SESSION_ID ] Configured fingerprint differs; retaining usable file auth. Set TEDDY_FORCE_SESSION_BOOTSTRAP=true only for an intentional replacement.', 'yellow')
-            }
-            const saved = rememberSessionIdFingerprint(currentSessionFingerprint)
-            if (saved) {
-                log('[ SESSION_ID ] Existing file auth adopted; fingerprint recorded in SQLite.', 'green')
-            }
-        }
-        if (revokedSessionFingerprints.length > 0 && !sessionIdRevoked) {
-            clearRevokedSessionIdFingerprint()
-        }
-        await saveLoginMethod('session')
-        log('[ SESSION_ID ] Existing usable file session retained; rebuilding SQLite auth if needed.', 'cyan')
-    } else {
-        log('[ SESSION_ID ] No SESSION_ID in .env — checking for a saved session...', 'yellow')
-    }
-
-    // Integrity check on stored session
-    await checkSessionIntegrityAndClean()
-
-    // Use existing stored session if valid
-    if (sessionExists()) {
-        log('[ SESSION_ID ] Saved session found — continuing with it.', 'green')
-        await startTeddyxBot()
-        checkEnvStatus()
-        return
-    }
-
-    // A verified SQLite auth state is complete on its own.
-    if (hasVerifiedSQLiteAuth(teddyDatabase._db)) {
-        log('[ AUTH ] Verified SQLite auth found; starting without session files.', 'green')
-        await saveLoginMethod('session')
-        await startTeddyxBot()
-        checkEnvStatus()
-        return
-    }
-
-    // Legacy fallback for databases created before complete auth storage.
-    const restoredFromDB = await restoreSessionFromDB()
-    if (restoredFromDB) {
-        await saveLoginMethod('session')
-        await startTeddyxBot()
-        checkEnvStatus()
-        return
-    }
-
-    // No SESSION_ID and no stored session — show the interactive login menu.
-    log(chalk.black.bgYellowBright('[ LOGIN ] No SESSION_ID found and no stored session. Launching login menu...'), 'white')
-    const loginMethod = await getLoginMethod()
-    if (loginMethod === 'session') {
-        if (sessionServer.isTeddyHandle(global.SESSION_ID)) {
-            await connectViaSessionServer({
-                sessionId: String(global.SESSION_ID).trim(),
-                fingerprint: fingerprintSessionId(String(global.SESSION_ID).trim()),
-                sqliteAuthReady: hasVerifiedSQLiteAuth(teddyDatabase._db),
-                forceBootstrap: true,
-                usableFileSession: false,
-            })
-            checkEnvStatus()
-            return
-        }
-        try {
-            await downloadSessionData()
-            if (!sessionExists()) {
-                throw new Error('Session file was not written — SESSION_ID may be corrupt or expired.')
-            }
-            log('[ LOGIN ] ✅ Session ID accepted. Connecting...', 'green')
-        } catch (e) {
-            log(`[ LOGIN ] ❌ Failed to load session: ${e.message}`, 'red', true)
-            log('Please check your SESSION_ID and try again. Retrying in 5 seconds...', 'yellow')
-            await delay(5000)
-            return main()
-        }
-    }
-    await startTeddyxBot()
     checkEnvStatus()
 }
 
-// ─── Keep-Alive HTTP Server ────────────────────────────────────────────────────
 
+// Start the lightweight keep-alive HTTP server.
 function startKeepAliveServer() {
     const express   = require('express');
     const http      = require('http');
     const app       = express();
     const START_TIME = Date.now();
 
-    // Read-only status dashboard — server-rendered, no client JS, auto-refreshes.
     app.get('/', (req, res) => {
         const uptimeMs = Date.now() - START_TIME;
         const totalSeconds = Math.floor(uptimeMs / 1000);
@@ -2562,12 +2696,8 @@ function startKeepAliveServer() {
         const platform = detectPlatform();
         const connected = global.botState === 'connected';
         const botNum = global.currentSock?.user?.id?.split(':')[0];
-        const loggedOut = global.teddyLoggedOut === true;
-        const statusLabel = loggedOut ? 'LOGGED OUT' : (connected ? 'OPERATIONAL • ACTIVE' : (global.botState === 'connecting' ? 'CONNECTING' : 'OFFLINE'));
+        const statusLabel = connected ? 'OPERATIONAL • ACTIVE' : (global.botState === 'connecting' ? 'CONNECTING' : 'OFFLINE');
         const statusColor = connected ? '#00ffe0' : (global.botState === 'connecting' ? '#ffb703' : '#e94560');
-        const loggedOutBanner = loggedOut
-            ? '<div class="card" style="border-color:rgba(233,69,96,.65);box-shadow:0 0 24px rgba(233,69,96,.35)"><div class="card-title">⚠️ SESSION ENDED</div><div class="card-value small" style="color:#e94560">LOGGED OUT</div><div class="card-sub">inject a new session (SESSION_ID) or pair manually in the terminal, then restart the bot</div></div>'
-            : ';';
 
         res.send(`<!DOCTYPE html>
 <html lang="en">
@@ -2575,110 +2705,132 @@ function startKeepAliveServer() {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="refresh" content="10">
-  <title>TEDDY-XMD ULTRA — Dashboard</title>
+  <title>TEDDY-XMD-ULTRA — Dashboard</title>
   <style>
-    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap');
-    :root {
-      color-scheme: dark;
-      --bg: #070b14;
-      --panel: rgba(17, 25, 43, .78);
-      --line: rgba(148, 163, 184, .15);
-      --muted: #91a0b8;
-      --cyan: #43e8ff;
-      --violet: #a78bfa;
-      --green: #4ade80;
-    }
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&family=JetBrains+Mono:wght@400;600&display=swap');
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
+      background: radial-gradient(circle at 20% 30%, #0a0f1e, #03060c);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      color: #e2f0ff;
       min-height: 100vh;
-      padding: 42px 20px;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
+      padding: 2rem;
+      position: relative;
       overflow-x: hidden;
-      color: #edf5ff;
-      font-family: 'DM Sans', sans-serif;
-      background:
-        radial-gradient(ellipse at 12% 8%, rgba(67,232,255,.14), transparent 34%),
-        radial-gradient(ellipse at 90% 88%, rgba(167,139,250,.16), transparent 36%),
-        linear-gradient(145deg, #070b14 0%, #0b1222 52%, #080d18 100%);
     }
-    body::before, body::after {
+    body::before {
       content: '';
       position: fixed;
-      width: 280px; height: 280px;
-      border-radius: 50%;
-      filter: blur(90px);
-      opacity: .16;
+      top: 0; left: 0;
+      width: 100%; height: 100%;
+      background-image: radial-gradient(2px 2px at 20px 30px, #00ffe0, rgba(0,0,0,0)), radial-gradient(1px 1px at 80px 140px, #ff6b35, rgba(0,0,0,0)), radial-gradient(3px 3px at 260px 80px, #00aaff, rgba(0,0,0,0));
+      background-size: 200px 200px, 180px 180px, 220px 220px;
+      background-repeat: no-repeat;
+      opacity: 0.3;
       pointer-events: none;
+      animation: drift 60s linear infinite;
     }
-    body::before { top: -130px; left: -100px; background: #22d3ee; }
-    body::after { right: -120px; bottom: -140px; background: #8b5cf6; }
-    .wrapper { width: 100%; max-width: 760px; position: relative; z-index: 1; }
-    .header { text-align: center; margin-bottom: 30px; }
-    .brand-mark {
-      width: 62px; height: 62px; margin: 0 auto 17px;
-      display: grid; place-items: center; border-radius: 20px;
-      font-size: 30px;
-      background: linear-gradient(145deg, rgba(67,232,255,.18), rgba(167,139,250,.2));
-      border: 1px solid rgba(125,211,252,.28);
-      box-shadow: 0 10px 40px rgba(34,211,238,.12), inset 0 1px rgba(255,255,255,.12);
+    @keyframes drift {
+      0% { background-position: 0 0, 0 0, 0 0; }
+      100% { background-position: 400px 400px, 300px 300px, 500px 500px; }
     }
+    .wrapper { max-width: 500px; width: 100%; z-index: 2; position: relative; }
+    .header { text-align: center; margin-bottom: 2.5rem; }
     .bot-name {
-      font-family: 'Space Grotesk', sans-serif;
-      font-size: clamp(2rem, 7vw, 3.25rem);
-      line-height: 1.1; font-weight: 700; letter-spacing: -.055em;
-      background: linear-gradient(100deg, #f8fafc 8%, #67e8f9 48%, #c4b5fd 92%);
-      -webkit-background-clip: text; background-clip: text; color: transparent;
+      font-family: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', 'Consolas', 'Courier New', monospace;
+      font-size: 2.5rem;
+      font-weight: 700;
+      background: linear-gradient(135deg, #00ffe0, #ff6b35);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      text-shadow: 0 0 20px rgba(0,255,224,0.3);
+      letter-spacing: -0.02em;
+      display: inline-block;
+      animation: glitch 3s infinite;
     }
-    .tagline { margin-top: 10px; color: var(--muted); font-size: .76rem; font-weight: 700; letter-spacing: .22em; text-transform: uppercase; }
+    @keyframes glitch {
+      0%, 100% { transform: skew(0deg, 0deg); opacity: 1; }
+      95% { transform: skew(0deg, 0deg); opacity: 1; }
+      96% { transform: skew(2deg, 1deg); opacity: 0.8; text-shadow: -2px 0 #ff6b35, 2px 0 #00ffe0; }
+      97% { transform: skew(-1deg, -0.5deg); opacity: 0.9; }
+    }
+    .tagline { font-size: 0.8rem; letter-spacing: 4px; text-transform: uppercase; color: #7f9eb5; margin-top: 0.5rem; }
     .status-badge {
-      display: inline-flex; align-items: center; gap: 9px;
-      margin-top: 21px; padding: 9px 16px; border-radius: 999px;
-      color: ${connected ? '#86efac' : (global.botState === 'connecting' ? '#fcd34d' : '#fda4af')};
-      background: ${connected ? 'rgba(34,197,94,.10)' : (global.botState === 'connecting' ? 'rgba(245,158,11,.10)' : 'rgba(244,63,94,.10)')};
-      border: 1px solid ${connected ? 'rgba(74,222,128,.25)' : (global.botState === 'connecting' ? 'rgba(251,191,36,.25)' : 'rgba(251,113,133,.25)')};
-      font-size: .72rem; font-weight: 800; letter-spacing: .1em;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      background: rgba(0,255,224,0.1);
+      border-radius: 60px;
+      padding: 0.4rem 1.5rem;
+      margin-top: 1.2rem;
+      font-size: 0.75rem;
+      font-weight: 500;
+      letter-spacing: 1px;
+      backdrop-filter: blur(4px);
     }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: ${statusColor}; box-shadow: 0 0 13px ${statusColor}; animation: pulse 1.6s infinite; }
-    @keyframes pulse { 50% { opacity: .42; transform: scale(.78); } }
-    .dashboard-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; margin: 0 auto 24px; }
+    .dot {
+      width: 10px; height: 10px;
+      background: ${statusColor};
+      border-radius: 50%;
+      box-shadow: 0 0 8px ${statusColor};
+      animation: pulse 1.4s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.8); }
+    }
+    .dashboard-grid { display: flex; flex-direction: column; align-items: center; gap: 1.5rem; margin-bottom: 2rem; }
     .card {
-      min-width: 0; padding: 23px 21px; position: relative; overflow: hidden;
-      text-align: left; border-radius: 20px;
-      background: linear-gradient(145deg, rgba(20,31,52,.88), rgba(12,19,34,.82));
-      border: 1px solid var(--line);
-      box-shadow: 0 14px 35px rgba(0,0,0,.18), inset 0 1px rgba(255,255,255,.035);
-      transition: transform .22s ease, border-color .22s ease, box-shadow .22s ease;
+      width: 100%; max-width: 400px;
+      background: rgba(10, 20, 28, 0.65);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(0, 255, 224, 0.2);
+      border-radius: 0;
+      padding: 1.5rem;
+      transition: transform 0.2s ease, border-color 0.2s;
+      box-shadow: 0 0 15px rgba(0, 255, 224, 0.2), 0 8px 20px rgba(0,0,0,0.2);
+      text-align: center;
+      position: relative;
+      overflow: hidden;
     }
-    .card::after { content: ''; position: absolute; width: 110px; height: 110px; right: -55px; top: -65px; border-radius: 50%; background: rgba(67,232,255,.08); filter: blur(3px); }
-    .card:hover { transform: translateY(-4px); border-color: rgba(103,232,249,.38); box-shadow: 0 18px 42px rgba(0,0,0,.28), 0 0 25px rgba(34,211,238,.07); }
-    .card-title { position: relative; z-index: 1; display: flex; align-items: center; gap: 9px; margin-bottom: 15px; color: #9aabc3; font-size: .68rem; font-weight: 800; letter-spacing: .13em; }
-    .card-value { position: relative; z-index: 1; color: #f1f7ff; font-family: 'Space Grotesk', sans-serif; font-size: clamp(1.15rem, 4vw, 1.65rem); font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
-    .card-value.small { font-size: clamp(.98rem, 3.2vw, 1.25rem); }
-    .card-sub { position: relative; z-index: 1; margin-top: 9px; color: #74849d; font-size: .72rem; }
-    .footer { padding: 19px 12px 0; text-align: center; color: #8494ad; font-size: .78rem; letter-spacing: .035em; }
-    .footer strong { color: #67e8f9; font-weight: 800; }
-    .footer-brand { color: #c4b5fd; font-weight: 700; }
-    .refresh-note { margin-top: 12px; text-align: center; color: #64748b; font-size: .68rem; }
-    @media (max-width: 520px) {
-      body { padding: 30px 15px; align-items: flex-start; }
-      .header { margin-bottom: 24px; }
-      .dashboard-grid { gap: 11px; }
-      .card { padding: 18px 15px; border-radius: 16px; }
-      .card-title { font-size: .61rem; letter-spacing: .09em; }
-      .card-sub { font-size: .66rem; }
+    .card::before, .card::after {
+      content: '';
+      position: absolute;
+      width: 50px; height: 50px;
+      pointer-events: none;
+      transition: 0.3s;
     }
-    @media (max-width: 350px) { .dashboard-grid { grid-template-columns: 1fr; } }
+    .card::before { top: 0; left: 0; border-top: 2px solid #00ffe0; border-left: 2px solid #00ffe0; border-radius: 0 0 20px 0; box-shadow: -2px -2px 12px rgba(0,255,224,0.5); }
+    .card::after  { bottom: 0; right: 0; border-bottom: 2px solid #ff6b35; border-right: 2px solid #ff6b35; border-radius: 20px 0 0 0; box-shadow: 2px 2px 12px rgba(255,107,53,0.5); }
+    .card:hover::before { border-top-color: #ff6b35; border-left-color: #ff6b35; box-shadow: -2px -2px 18px #ff6b35; }
+    .card:hover::after  { border-bottom-color: #00ffe0; border-right-color: #00ffe0; box-shadow: 2px 2px 18px #00ffe0; }
+    .card:hover { transform: translateY(-4px); border-color: rgba(0, 255, 224, 0.6); box-shadow: 0 0 25px rgba(0,255,224,0.3), 0 15px 30px rgba(0,0,0,0.3); }
+    .card-title { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 2px; color: #6c8ea0; margin-bottom: 0.75rem; display: flex; align-items: center; justify-content: center; gap: 0.5rem; }
+    .card-value { font-family: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', 'Consolas', 'Courier New', monospace; font-size: 1.6rem; font-weight: 600; color: #00ffe0; text-shadow: 0 0 6px rgba(0,255,224,0.3); line-height: 1.2; word-break: break-word; }
+    .card-value.small { font-size: 1.2rem; }
+    .card-sub { font-size: 0.65rem; color: #8aaec0; margin-top: 0.6rem; border-top: 1px dashed rgba(0,255,224,0.2); padding-top: 0.6rem; }
+    .footer { text-align: center; margin-top: 2rem; font-size: 0.7rem; color: #5a7c8c; letter-spacing: 1px; text-transform: uppercase; }
+    .footer strong { color: #00ffe0; }
+    .refresh-note { text-align: center; font-size: 0.65rem; margin-top: 1rem; opacity: 0.6; }
+    @media (max-width: 480px) {
+      body { padding: 1rem; }
+      .bot-name { font-size: 1.8rem; }
+      .card-value { font-size: 1.3rem; }
+      .card-value.small { font-size: 1rem; }
+      .card { max-width: 100%; }
+    }
   </style>
 </head>
 <body>
 <div class="wrapper">
-  ${loggedOutBanner}
   <div class="header">
-    <div class="brand-mark">🧸</div>
-    <div class="bot-name">TEDDY-XMD ULTRA</div>
-    <div class="tagline">King of Automation · Teddy Tech</div>
+    <div class="bot-name">TEDDY-XMD-ULTRA</div>
+    <div class="tagline">Autonomous Bot Matrix</div>
     <div class="status-badge">
       <span class="dot"></span> ${statusLabel}
     </div>
@@ -2706,7 +2858,7 @@ function startKeepAliveServer() {
     </div>
   </div>
   <div class="footer">
-    ⚡ Powered by <strong>Teddy Tech</strong> <span class="footer-brand">· TEDDY-XMD ULTRA</span>
+    ⚡ Powered by <strong>Teddy</strong> &nbsp;|&nbsp; TEDDY-XMD-ULTRA
   </div>
   <div class="refresh-note">⟳ dashboard auto-refreshes every 10 seconds</div>
 </div>
@@ -2719,7 +2871,24 @@ function startKeepAliveServer() {
     app.get('/health/details', async (req, res) => {
         try {
             const databaseHealth = teddyDatabase.getDatabaseHealth();
-            const authStats = getSQLiteAuthStats(teddyDatabase._db);
+            // Auth is multi-file in the resolved session directory, so report that state
+            // instead of the (now unused) SQLite auth store.
+            const _credsFile = path.join(teddyAuth.SESSION_DIR, 'creds.json');
+            let _fileCreds = null;
+            try { _fileCreds = JSON.parse(fs.readFileSync(_credsFile, 'utf8')); } catch (_) {}
+            const _keyFiles = (() => {
+                try { return fs.readdirSync(teddyAuth.SESSION_DIR).filter(f => f !== 'creds.json' && f.endsWith('.json')); }
+                catch (_) { return []; }
+            })();
+            const authStats = {
+                verified: Boolean(_fileCreds && _fileCreds.noiseKey && _fileCreds.signedIdentityKey && _fileCreds.signedPreKey),
+                hasCreds: Boolean(_fileCreds),
+                totalKeys: _keyFiles.length,
+                byType: [],
+                pendingFileMigration: false,
+                invalidReason: null,
+                source: 'session-files',
+            };
             let antiDelete = null;
             try {
                 antiDelete = require('./commands/owner/antidelete').getStoreStats();
@@ -2738,14 +2907,13 @@ function startKeepAliveServer() {
                     integrity: databaseHealth.lastIntegrityCheck,
                     maintenance: databaseHealth.maintenance,
                     remoteSync: databaseHealth.remoteSync,
-                    authMirror: databaseHealth.authMirror,
-                    postgres: databaseHealth.postgres,
-                    mongo: databaseHealth.mongo,
+                    remote: (() => { try { return teddyDatabase.getRemoteStatus() } catch (_) { return null } })(),
                 },
                 stability: {
                     replayDrain: replayDrain.getStats(),
                 },
                 auth: {
+                    sessionDir: teddyAuth.SESSION_DIR,
                     verified: authStats.verified,
                     hasCreds: authStats.hasCreds,
                     totalKeys: authStats.totalKeys,
@@ -2785,8 +2953,7 @@ function startKeepAliveServer() {
         log('[ WEB ] Chat UI unavailable:', e.message, 'red');
     }
 
-    // Optional HTTPS for the web chat. Phone browsers only allow the camera on HTTPS pages.
-    // Set WEB_TLS_CERT and WEB_TLS_KEY to the PEM files of a real certificate. Without them the server stays on HTTP.
+    // Optional HTTPS: phone browsers only allow camera access on HTTPS pages.
     let webTls = null;
     if (process.env.WEB_TLS_CERT && process.env.WEB_TLS_KEY) {
         try {
@@ -2801,8 +2968,7 @@ function startKeepAliveServer() {
     const server = webTls ? require('https').createServer(webTls, app) : http.createServer(app);
     const webScheme = webTls ? 'https' : 'http';
 
-    // Pterodactyl exposes the primary allocation as SERVER_PORT; other hosts
-    // (Render/Koyeb/Heroku) use PORT. Bind whichever the platform provides.
+    // Pterodactyl exposes the allocation as SERVER_PORT; Render/Koyeb/Heroku use PORT.
     const PORTS_TO_TRY = process.env.SERVER_PORT
         ? [parseInt(process.env.SERVER_PORT, 10)]
         : process.env.PORT
@@ -2811,17 +2977,17 @@ function startKeepAliveServer() {
 
     let portIndex = 0;
 
+    // Bind the keep-alive server to an available port.
     function tryListen() {
         if (portIndex >= PORTS_TO_TRY.length) return;
         const PORT = PORTS_TO_TRY[portIndex];
         server.listen(PORT, '0.0.0.0');
 
         server.once('listening', () => {
-            log(`[ WEB ] listening on 0.0.0.0:${PORT} (${webScheme}) — open /chat`, 'cyan');
-            const selfPingUrl = process.env.APP_URL || `${webScheme}://localhost:${PORT}/health`;
-            const pingLib = selfPingUrl.startsWith('https') ? require('https') : http;
+            log(`[ WEB ] listening on port ${PORT} — ${webScheme}://<host>:${PORT}/chat`, 'green');
+            const selfPingUrl = process.env.APP_URL || `http://localhost:${PORT}/health`;
             setInterval(() => {
-                pingLib.get(selfPingUrl, { rejectUnauthorized: false }, (r) => {}).on('error', () => {});
+                http.get(selfPingUrl, (r) => {}).on('error', () => {});
             }, 4 * 60 * 1000);
         });
 
@@ -2853,9 +3019,9 @@ global.__TEDDY_SHUTDOWN = async () => {
         try { global._envWatcher?.close?.() } catch (_) {}
         try { diskManager?.stop?.() } catch (_) {}
         try { stopScheduledCleanups() } catch (_) {}
-        // Anti-delete and group stats keep small in-memory debounce queues; flush both before closing SQLite.
         try { global.__TEDDY_FLUSH_ANTIDELETE?.() } catch (_) {}
         try { global.__TEDDY_FLUSH_GROUP_STATS?.() } catch (_) {}
+        try { flushMessageSecretStore() } catch (_) {}
         try {
             const sock = global.currentSock
             if (sock?.ws?.close) sock.ws.close()
@@ -2870,9 +3036,6 @@ global.__TEDDY_SHUTDOWN = async () => {
     return global._shutdownPromise
 }
 
-// ─── Standard stop signals ───────────────────────────────────────────────────
-// SIGTERM (panel "Stop") / SIGINT (Ctrl-C) → run the same graceful routine
-// above, then exit 0 (clean stop: no "crashed state", DB properly closed).
 for (const teddySignal of ['SIGINT', 'SIGTERM']) {
     process.on(teddySignal, () => {
         global.__TEDDY_SHUTDOWN()
@@ -2883,7 +3046,6 @@ for (const teddySignal of ['SIGINT', 'SIGTERM']) {
 
 keepAliveServer = startKeepAliveServer();
 
-// ─── Boot ──────────────────────────────────────────────────────────────────────
 
 main().catch(err => log(`Fatal error: ${err.message}`, 'red', true))
 

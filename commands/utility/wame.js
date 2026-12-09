@@ -7,7 +7,7 @@
  *   3. Phone number in the current message args (fallback: .wame 254712345678)
  */
 
-const { resolvePhone } = require('../../utils/jidHelper');
+const { resolvePhone, isLidJid } = require('../../utils/jidHelper');
 
 // ── JID normalisation ─────────────────────────────────────────────────────────
 
@@ -27,13 +27,16 @@ function stripJid(jid) {
  * phone number. resolvePhone uses the SQLite lid_map and may learn a new mapping
  * from Baileys' in-memory state while the bot is connected.
  */
-async function jidToNumber(sock, jid) {
+async function jidToNumber(sock, jid, options = {}) {
     if (!jid || typeof jid !== 'string') return null;
 
-    const resolved = await resolvePhone(sock, jid);
+    const resolved = await resolvePhone(sock, jid, options);
     if (resolved) return String(resolved).replace(/\D/g, '');
 
-    // Regular JID fallback: strip :xx device suffix and @domain.
+    // LID digits are an internal account identifier, not a phone number.
+    if (isLidJid(jid)) return null;
+
+    // Regular phone JID fallback: strip :xx device suffix and @domain.
     const raw = stripJid(jid);
     return raw ? raw.replace(/\D/g, '') : null;
 }
@@ -241,8 +244,8 @@ module.exports = {
     name: 'wame',
     aliases: ['walink', 'whatslink', 'openwa'],
     category: 'utility',
-    description: 'Generate a wa.me link from a quoted message or a number',
-    usage: '.wame  (reply to a message)  OR  .wame <number>',
+    description: 'Generate a wa.me link from a quoted message, phone number, or WhatsApp username',
+    usage: '.wame (reply to a message) | .wame <number> | .wame @username',
 
     async execute(sock, msg, args, extra) {
         try {
@@ -252,9 +255,28 @@ module.exports = {
             const ctx    = msg.message?.extendedTextMessage?.contextInfo;
             const quoted = ctx?.quotedMessage;
 
+            // WhatsApp username links use wa.me/<username> and do not require
+            // the private phone number. Accept either `@username` or `username`.
+            const usernameInput = args.join('').trim().replace(/^@/, '');
+            if (/[A-Za-z]/.test(usernameInput) && /^[A-Za-z0-9._-]{1,64}$/.test(usernameInput)) {
+                const usernameLink = `https://wa.me/${encodeURIComponent(usernameInput)}`;
+                return sock.sendMessage(extra.from, {
+                    text: `🔗 *WhatsApp Username Link*\n\n👤 *Username:* @${usernameInput}\n🌐 *Link:* ${usernameLink}`
+                }, { quoted: msg });
+            }
+
             // ── 1. Quoted message sender JID (handles :xx suffix and @lid) ────
-            if (quoted && ctx?.participant) {
-                rawNumber = await jidToNumber(sock, ctx.participant);
+            if (quoted && (ctx?.participant || ctx?.participantAlt || ctx?.participantPn)) {
+                const quotedJid = ctx.participant || ctx.participantAlt || ctx.participantPn;
+                const altJid = quotedJid === ctx.participant
+                    ? ctx.participantAlt || ctx.participantPn
+                    : ctx.participant || ctx.participantAlt || ctx.participantPn;
+                const chatJid = msg.key?.remoteJid;
+                rawNumber = await jidToNumber(sock, quotedJid, {
+                    alt: altJid,
+                    groupJid: String(chatJid || '').endsWith('@g.us') ? chatJid : null,
+                    groupMetadata: extra.groupMetadata,
+                });
                 if (rawNumber) source = 'quoted sender';
             }
 
@@ -283,10 +305,11 @@ module.exports = {
             // ── Nothing found ─────────────────────────────────────────────────
             if (!rawNumber || rawNumber.length < 7) {
                 return extra.reply(
-                    '❌ No phone number found.\n\n' +
+                    '❌ No phone number found. If the person uses a WhatsApp username, enter it directly.\n\n' +
                     '*Usage:*\n' +
                     '• Reply to any message → `.wame`\n' +
-                    '• Direct number → `.wame 254712345678`'
+                    '• Direct number → `.wame 254712345678`\n' +
+                    '• WhatsApp username → `.wame @username`'
                 );
             }
 

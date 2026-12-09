@@ -1,70 +1,57 @@
 {
   "name": "teddy-xmd-ultra",
-  "version": "3.0.0",
-  "description": "TEDDY-XMD-ULTRA WhatsApp automation bot by Teddy",
-  "main": "index.js",
-  "type": "commonjs",
-  "scripts": {
-    "start": "node index.js",
-    "build": "node obfuscator.js",
-    "dev": "nodemon index.js",
-    "test": "node --test test/",
-    "install:no-puppeteer": "PUPPETEER_SKIP_DOWNLOAD=true PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true npm install"
-  },
-  "keywords": [
-    "whatsapp bot",
-    "Teddy-Ultra",
-    "bot",
-    "baileys",
-    "library"
-  ],
-  "author": "Teddy",
+  "version": "3.1.0",
+  "private": true,
+  "description": "TEDDY-XMD-ULTRA WhatsApp automation bot with multi-file authentication, pairing-code and QR login, and exponential reconnect policy.",
   "license": "MIT",
   "engines": {
-    "node": ">=20.0.0 <21.0.0",
-    "npm": ">=10.x"
+    "node": "22.x"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "7.0.0-rc14",
-    "awesome-phonenumber": "^7.8.0",
-    "axios": "^1.19.0",
-    "better-sqlite3": "11.10.0",
-    "chalk": "^4.1.2",
+    "@hapi/boom": "^9.1.4",
+    "@napi-rs/canvas": "^1.2.1",
+    "@whiskeysockets/baileys": "github:eminentboy11/jxb-dist",
+    "adm-zip": "^0.6.1",
+    "awesome-phonenumber": "^5.9.0",
+    "axios": "^1.22.0",
+    "better-sqlite3": "^11.7.0",
+    "canvaskit-wasm": "^0.42.0",
+    "chalk": "^5.6.2",
     "cheerio": "^1.2.0",
-    "docx": "^9.7.1",
-    "dotenv": "^17.4.2",
-    "express": "^5.2.1",
+    "docx": "^9.16.2",
+    "dotenv": "^16.4.5",
+    "express": "^4.22.1",
     "ffmpeg-static": "^5.3.0",
-    "file-type": "^16.5.4",
+    "file-type": "^21.3.4",
     "fluent-ffmpeg": "^2.1.3",
     "form-data": "^4.0.6",
-    "gifted-btns": "^1.0.2",
-    "jimp": "^1.6.1",
-    "js-confuser": "^1.7.3",
     "javascript-obfuscator": "^4.1.1",
-    "lolcatjs": "^2.4.3",
-    "mammoth": "^1.12.0",
-    "moment-timezone": "^0.5.48",
-    "mongodb": "^6.21.0",
+    "jimp": "^1.7.0",
+    "js-confuser": "^2.1.3",
+    "lolcatjs": "^2.2.6",
+    "mammoth": "^1.13.1",
+    "moment-timezone": "^0.5.43",
     "mumaker": "^2.0.0",
     "node-cache": "^5.1.2",
-    "node-fetch": "^2.7.0",
+    "node-fetch": "^3.3.2",
     "node-webpmux": "^3.2.1",
+    "pako": "^3.0.3",
     "pdf-parse": "^2.4.5",
-    "pdfkit": "^0.18.0",
-    "pg": "^8.22.0",
-    "pino": "^9.14.0",
+    "pdfkit": "^0.21.0",
+    "pg": "^8.13.1",
+    "pino": "^9.6.0",
     "qrcode": "^1.5.4",
-    "ruhend-scraper": "^9.0.8",
-    "sharp": "^0.34.5",
-    "sql.js": "^1.10.2",
-    "webp-converter": "^2.3.3",
+    "ruhend-scraper": "^10.0.3",
+    "sharp": "^0.35.6",
+    "sql.js": "^1.17.0",
+    "webp-converter": "^3.0.1",
+    "xlsx": "^0.18.5",
     "yt-search": "^2.13.1"
   },
-  "devDependencies": {
-    "nodemon": "^3.1.14"
+  "optionalDependencies": {
+    "mongodb": "^6.12.0"
   },
-  "overrides": {
-    "form-data": "^4.0.6"
+  "scripts": {
+    "start": "node index.js"
   }
 }

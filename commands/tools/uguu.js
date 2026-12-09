@@ -5,7 +5,7 @@
 
 const axios = require('axios');
 const FormData = require('form-data');
-const { sendButtons } = require('gifted-btns');
+const { sendButtons } = require('../../utils/teddyButtons');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys'); // ✅ Added import
 const database = require('../../database');
 

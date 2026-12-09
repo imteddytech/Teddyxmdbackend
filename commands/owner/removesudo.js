@@ -1,9 +1,10 @@
 const database = require('../../database');
-const { resolvePhone } = require('../../utils/jidHelper');
+const { resolvePhone, isLidJid, jidUser } = require('../../utils/jidHelper');
 
-async function resolveToPhone(sock, jid) {
-    const phone = await resolvePhone(sock, jid);
-    return phone ? String(phone).replace(/\D/g, '') : null;
+async function resolveToPhone(sock, jid, options = {}) {
+    const phone = await resolvePhone(sock, jid, options);
+    const digits = phone ? String(phone).replace(/\D/g, '') : '';
+    return digits.length >= 7 ? digits : null;
 }
 
 module.exports = {
@@ -15,61 +16,61 @@ module.exports = {
     ownerOnly: true,
 
     async execute(sock, msg, args, extra) {
-        const { from, reply, react } = extra;
+        const { from, reply, react, groupMetadata } = extra;
 
-        // â”€â”€ removesudo all â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (args[0]?.toLowerCase() === 'all') {
             const mods = database.getModerators();
-            if (!mods || mods.length === 0) {
-                return reply(` There are no sudo users to remove.`);
-            }
-            for (const num of mods) {
-                database.removeModerator(num);
-            }
-            await react('🤥');
-            return reply(`¸ *All sudo users removed.*\n\n*Cleared:* ${mods.length} user${mods.length !== 1 ? 's' : ''}`);
+            if (!mods || mods.length === 0) return reply('📭 There are no sudo users to remove.');
+            for (const id of mods) database.removeModerator(id);
+            await react('🗑️');
+            return reply(`✅ *All sudo users removed.*\n\n*Cleared:* ${mods.length} user${mods.length !== 1 ? 's' : ''}`);
         }
 
-        // â”€â”€ removesudo @user / number â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-        const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
-        const quoted = msg.message?.extendedTextMessage?.contextInfo?.participant;
-
+        const contextInfo = msg.message?.extendedTextMessage?.contextInfo || {};
+        const mentioned = contextInfo.mentionedJid || [];
+        const quoted = contextInfo.participant || contextInfo.participantAlt || contextInfo.participantPn;
         let targetJid = mentioned[0] || quoted || null;
+        let altJid = null;
+
+        if (targetJid && targetJid === quoted) {
+            altJid = contextInfo.participantAlt || contextInfo.participantPn || null;
+        } else if (targetJid && targetJid === mentioned[0]) {
+            const alternates = contextInfo.mentionedJidAlt || contextInfo.mentionedJidPn || [];
+            altJid = Array.isArray(alternates) ? alternates[0] : alternates;
+        }
 
         if (!targetJid && args[0]) {
-            const num = args[0].replace(/\D/g, '');
-            if (num.length >= 7) targetJid = `${num}@s.whatsapp.net`;
+            const digits = args[0].replace(/\D/g, '');
+            if (digits.length >= 7) targetJid = `${digits}@s.whatsapp.net`;
         }
 
         if (!targetJid) {
-            return reply(
-                `âŒ *Usage:*\n` +
-                `  ${database.getBotSetting('prefix')}removesudo @user\n` +
-                `  ${database.getBotSetting('prefix')}removesudo 254712345678\n` +
-                `  ${database.getBotSetting('prefix')}removesudo all ” remove every sudo user`
-            );
+            return reply(`❌ *Usage:*\n${database.getBotSetting('prefix')}removesudo @user\n${database.getBotSetting('prefix')}removesudo 254712345678\n${database.getBotSetting('prefix')}removesudo all`);
         }
 
-        let number = await resolveToPhone(sock, targetJid);
+        const number = await resolveToPhone(sock, targetJid, {
+            alt: altJid,
+            groupJid: String(from || '').endsWith('@g.us') ? from : null,
+            groupMetadata,
+        });
+        const lidUser = isLidJid(targetJid) ? jidUser(targetJid) : null;
+        const lidModeratorId = lidUser ? `lid:${lidUser}` : null;
+        const moderatorId = (lidModeratorId && database.isModerator(lidModeratorId))
+            ? lidModeratorId
+            : number || lidModeratorId;
 
-        if (!number) {
-            const rawLid = targetJid.split('@')[0].split(':')[0];
-            return reply(` Could not resolve LID @${rawLid} to a phone number.\n\nTry using the phone number directly:\n${database.getBotSetting('prefix')}removesudo 254712345678`);
+        if (!moderatorId) {
+            return reply('❌ Could not identify that account. Mention the person in a group or provide their phone number.');
         }
 
-        if (!database.isModerator(number)) {
-            return sock.sendMessage(from, {
-                text: ` @${number} is not a sudo user.`,
-                mentions: [`${number}@s.whatsapp.net`]
-            }, { quoted: msg });
+        if (!database.isModerator(moderatorId)) {
+            return reply(number ? `⚠️ @${number} is not a sudo user.` : '⚠️ This WhatsApp account is not a sudo user.');
         }
 
-        database.removeModerator(number);
+        database.removeModerator(moderatorId);
         await react('🚫');
-        const mentionJid = `${number}@s.whatsapp.net`;
-        await sock.sendMessage(from, {
-            text: `*@${number}* has been removed from sudo users.`,
-            mentions: [mentionJid]
-        }, { quoted: msg });
+        return reply(number
+            ? `✅ @${number} has been removed from sudo users.`
+            : '✅ The mentioned WhatsApp account has been removed from sudo users.');
     }
 };

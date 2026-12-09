@@ -1,8 +1,8 @@
 const os = require('os');
 const database = require('../../database');
-const { sendButtons }  = require('gifted-btns');
-const { applyFont }    = require('../../utils/fontConverter');
-const { loadCommands } = require('../../utils/commandLoader');
+let sendButtons;
+try { ({ sendButtons } = require('../../utils/teddyButtons')); } catch (_) { sendButtons = null; }
+const { applyFont }    = require('../../utils/text/fontConverter');
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -109,76 +109,26 @@ module.exports = {
                 `┗━━━━━━━━━━━━━━━━`
             );
 
-            await sendButtons(sock, chatId, {
-                title:  '',
-                text,
-                footer: `> Powered by ${database.getBotSetting('botName')}`,
-                buttons: [
-                    { id: `${prefix}ping_${dateNow}`,    text: '🏓 Ping'    },
-                    { id: `${prefix}uptime_${dateNow}`,  text: '⏱️ Uptime'  },
-                    { id: `${prefix}restart_${dateNow}`, text: '🔄 Restart' },
-                ],
-            }, { quoted: msg });
+            const footer = `> Powered by ${database.getBotSetting('botName')}`;
+            if (sendButtons) {
+                await sendButtons(sock, chatId, {
+                    title:  '',
+                    text,
+                    footer,
+                    buttons: [
+                        { id: `${prefix}ping_${dateNow}`,    text: '🏓 Ping'    },
+                        { id: `${prefix}uptime_${dateNow}`,  text: '⏱️ Uptime'  },
+                        { id: `${prefix}restart_${dateNow}`, text: '🔄 Restart' },
+                    ],
+                }, { quoted: msg });
+            } else {
+                await sock.sendMessage(chatId, { text: `${text}\n\n${footer}` }, { quoted: msg });
+                return;
+            }
 
-            // ── Listen for button taps ────────────────────────────────────────
-            const handleButton = async (event) => {
-                const messageData = event.messages[0];
-                if (!messageData?.message) return;
-
-                const selectedId = extractButtonResponseId(messageData);
-                if (!selectedId) return;
-                if (!selectedId.includes(`_${dateNow}`)) return;
-                if (messageData.key?.remoteJid !== chatId) return;
-
-                // Only original sender — silent ignore for everyone else
-                const responseSender = getResponseSender(messageData);
-                if (responseSender !== originalSender) return;
-
-                // Strip _dateNow + prefix → raw command name
-                // e.g. ".ping_1714000000000" → "ping"
-                const rawCommand = selectedId
-                    .replace(`_${dateNow}`, '')
-                    .replace(prefix, '')
-                    .trim();
-
-                // Look up command directly from loaded commands map
-                const cmd = loadCommands().get(rawCommand);
-
-                if (!cmd) {
-                    return await sock.sendMessage(chatId, {
-                        text: applyFont(
-                            `┏━━『 ERROR 』━━\n\n` +
-                            `➥ Reason ➜ Command *${rawCommand}* not found\n\n` +
-                            `┗━━━━━━━━━━━━━━━━`
-                        ),
-                    }, { quoted: messageData });
-                }
-
-                try {
-                    const extraData = {
-                        from:    chatId,
-                        sender:  responseSender,
-                        isGroup: chatId.endsWith('@g.us'),
-                        reply:   (text) => sock.sendMessage(chatId, { text }, { quoted: messageData }),
-                        quoted:  messageData,
-                    };
-
-                    await cmd.execute(sock, messageData, [], extraData);
-
-                } catch (err) {
-                    console.error(`[botstatus] button error (${rawCommand}):`, err.message);
-                    await sock.sendMessage(chatId, {
-                        text: applyFont(
-                            `┏━━『 ERROR 』━━\n\n` +
-                            `➥ Command ➜ ${rawCommand}\n` +
-                            `➥ Reason  ➜ ${err.message}\n\n` +
-                            `┗━━━━━━━━━━━━━━━━`
-                        ),
-                    }, { quoted: messageData });
-                }
-            };
-
-            sock.ev.on('messages.upsert', handleButton);
+            // Button IDs are handled once by handler.js. Do not install a
+            // second messages.upsert dispatcher here: it caused duplicate
+            // command execution and listener accumulation.
 
         } catch (error) {
             console.error('[botstatus] error:', error);

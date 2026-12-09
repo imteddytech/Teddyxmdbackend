@@ -5,7 +5,8 @@
  * session mechanism.
  */
 
-const sessionServer = require('../../utils/teddyDb/sessionServer');
+const crypto = require('crypto');
+const teddyAuth = require('../../utils/store/teddyAuth');
 
 module.exports = {
   name: 'getsession',
@@ -22,15 +23,14 @@ module.exports = {
     try {
       // The Session ID already lives in the bot's environment; never print
       // the raw value. Show a masked form plus a server reachability check.
-      if (sessionServer.isTokenModeActive()) {
-        const sessionId = sessionServer.getConfiguredToken();
+      const sessionId = String(process.env.SESSION_ID || '').trim();
+      if (sessionId) {
         const redacted = sessionId.slice(0, 8) + '…' + sessionId.slice(-4);
-        const fingerprint = sessionServer.sha256Hex(sessionId).slice(0, 8);
-        const status = sessionServer.getStatus();
-
+        const fingerprint = crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 8);
+        
         let serverLine = '';
         try {
-          const res = await fetch(`${sessionServer.getServerUrl()}/health`, {
+          const res = await fetch(`${teddyAuth.SERVER_URL}/health`, {
             signal: AbortSignal.timeout(5000),
           });
           serverLine = res.ok ? '\n📡 Server: reachable' : `\n📡 Server: HTTP ${res.status}`;
@@ -42,13 +42,13 @@ module.exports = {
           `╭━━『 *Session ID (active)* 』━━╮\n\n` +
           `🔑 Session ID: \`${redacted}\`\n` +
           `🔖 Fingerprint: \`${fingerprint}\`\n` +
-          `🔗 Server: ${sessionServer.getServerUrl()}\n` +
-          `📡 Status: ${status.authenticated ? 'loaded (active)' : 'configured'}` +
+          `🔗 Server: ${teddyAuth.SERVER_URL}\n` +
+          `📡 Status: configured` +
           `${serverLine}\n\n` +
           `📋 The full Session ID is in your bot's environment\n` +
           `(SESSION_ID).\n\n` +
           `⚠️ Lost it or suspect a leak? Re-pair at\n` +
-          `${sessionServer.getServerUrl()}/pair and set the fresh Session ID.\n` +
+          `${teddyAuth.SERVER_URL}/pair and set the fresh Session ID.\n` +
           `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━╯`
         );
       }
@@ -56,8 +56,8 @@ module.exports = {
       // ── No Session ID configured ─────────────────────────────────────────
       return extra.reply(
         '❌ *No Session ID configured.*\n\n' +
-        `1️⃣ Pair at ${sessionServer.getServerUrl()}/pair\n` +
-        '2️⃣ Copy your TEDDY-XMD~ Session ID\n' +
+        `1️⃣ Pair at ${teddyAuth.SERVER_URL}/pair\n` +
+        '2️⃣ Copy your TEDDY-XMD~ (or supported alias) Session ID\n' +
         "3️⃣ Set it as SESSION_ID in this bot's .env\n" +
         '4️⃣ Restart the bot'
       );

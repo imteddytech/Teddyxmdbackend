@@ -13,7 +13,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { loadCommands } = require('../../utils/commandLoader');
+const { loadCommands } = require('../../utils/commands/commandLoader');
 const { sendRichApp, RICH_FALLBACK } = require('../../utils/richApp');
 
 const TEMPLATE = fs.readFileSync(path.join(__dirname, 'help.html'), 'utf8');

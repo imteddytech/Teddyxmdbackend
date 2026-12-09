@@ -1,10 +1,10 @@
 /**
  * Fancy Text Command
  * Converts text to all 35 Unicode font/style variations locally — no API needed.
- * Reply to the output with .fancy <number> to get that style alone.
+ * Reply to the output with a bare number or .fancy <number> to get that style alone.
  */
 
-const { FONTS } = require('../../utils/fontConverter');
+const { FONTS } = require('../../utils/text/fontConverter');
 
 const NORMAL_LOWER  = 'abcdefghijklmnopqrstuvwxyz';
 const NORMAL_UPPER  = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -65,6 +65,9 @@ function convertChar(char, font) {
 }
 
 function applyFontStyle(text, font) {
+    if (font === FONTS.strikethrough) {
+        return [...text].map(ch => /[\p{L}\p{N}]/u.test(ch) ? `${ch}\u0336` : ch).join('');
+    }
     return [...text].map(ch => convertChar(ch, font)).join('');
 }
 
@@ -98,39 +101,90 @@ function extractStyledText(line) {
         .trim();
 }
 
+const MESSAGE_WRAPPERS = [
+    'ephemeralMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'documentWithCaptionMessage',
+];
+
+function unwrapMessage(message) {
+    let current = message?.message || message || {};
+    for (let depth = 0; depth < 8; depth++) {
+        const wrapper = MESSAGE_WRAPPERS.find(key => current?.[key]?.message);
+        if (!wrapper) break;
+        current = current[wrapper].message;
+    }
+    return current || {};
+}
+
+function getQuotedText(msg) {
+    const content = unwrapMessage(msg);
+    const context = content?.extendedTextMessage?.contextInfo ||
+        content?.imageMessage?.contextInfo ||
+        content?.videoMessage?.contextInfo ||
+        content?.audioMessage?.contextInfo ||
+        content?.documentMessage?.contextInfo ||
+        content?.stickerMessage?.contextInfo ||
+        content?.messageContextInfo;
+    const quoted = unwrapMessage(context?.quotedMessage);
+    return quoted?.conversation || quoted?.extendedTextMessage?.text || quoted?.imageMessage?.caption || '';
+}
+
+function isFancySelectionMessage(text = '') {
+    const value = String(text || '');
+    if (value.includes('Fancy Styles for:')) return true;
+    return value.split('\n').some(line => /^\s*\*\d+\.\*.*_\[[^\]\r\n]+\]_\s*$/.test(line));
+}
+
+async function safeReact(extra, emoji) {
+    try {
+        if (typeof extra?.react === 'function') await extra.react(emoji);
+    } catch (_) {}
+}
+
+function sendRawReply(sock, msg, extra, text) {
+    const chatId = extra?.from || msg?.key?.remoteJid;
+    return sock.sendMessage(chatId, { text }, msg?.key ? { quoted: msg } : undefined);
+}
+
 // ── Command ───────────────────────────────────────────────────────────────────
 module.exports = {
     name: 'fancy',
     aliases: ['fancytext', 'stylish', 'fonts'],
     category: 'general',
     description: 'Show text in all 35 Unicode font styles',
-    usage: '.fancy <text>  |  reply to fancy list with .fancy <number>',
+    usage: '.fancy <text>  |  reply to fancy list with <number> or .fancy <number>',
+    isFancySelectionMessage,
 
     async execute(sock, msg, args, extra) {
-        const quotedMsg  = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-        const quotedText = quotedMsg?.conversation || quotedMsg?.extendedTextMessage?.text || '';
+        const quotedText = getQuotedText(msg);
 
         // ── Mode 1: user replies to a fancy list with a single number ─────────
-        const isFancyReply = quotedText.includes('Fancy Styles for:');
+        const isFancyReply = isFancySelectionMessage(quotedText);
         const isSingleNum  = args.length === 1 && /^\d+$/.test(args[0]);
 
         if (isFancyReply && isSingleNum) {
-            const pick = parseInt(args[0]);
+            await safeReact(extra, '⏳');
+            const pick = parseInt(args[0], 10);
 
             // Scan quoted lines for the one that starts with *pick.*
             const quotedLines = quotedText.split('\n');
-            const prefix = `*${pick}.*`;
-            const targetLine = quotedLines.find(l => l.trimStart().startsWith(prefix));
+            const prefix = new RegExp(`^\\s*\\*${pick}\\.\\*`);
+            const targetLine = quotedLines.find(line => prefix.test(line));
 
             if (!targetLine) {
-                // Fallback: count total styles from quoted text and validate
-                const maxStyle = quotedLines.filter(l => /^\*\d+\.\*/.test(l.trimStart())).length;
-                const hint = maxStyle > 0 ? ` Pick a number between 1 and ${maxStyle}.` : '';
+                const maxStyle = Object.keys(FONTS).filter(key => key !== 'normal').length + COMBINING_STYLES.length;
+                const hint = ` Pick a number between 1 and ${maxStyle}, replying to the list message that contains it.`;
+                await safeReact(extra, '❌');
                 return extra.reply(`❌ Style #${pick} not found.${hint}`);
             }
 
             const clean = extractStyledText(targetLine);
-            return extra.reply(clean);
+            await sendRawReply(sock, msg, extra, clean);
+            await safeReact(extra, '✅');
+            return;
         }
 
         // ── Mode 2: generate the full fancy list ──────────────────────────────
@@ -146,7 +200,7 @@ module.exports = {
             '_Then reply to the result with_ *.fancy <number>* _to pick one style._'
         );
 
-        await extra.react('✨');
+        await safeReact(extra, '⏳');
 
         const lines = buildLines(input);
         const total  = lines.length;
@@ -160,18 +214,19 @@ module.exports = {
 
         const CHUNK_LIMIT = 60000;
         if (fullText.length <= CHUNK_LIMIT) {
-            await extra.reply(fullText);
+            await sendRawReply(sock, msg, extra, fullText);
         } else {
             // Send header + as many lines as fit per chunk
             let buf = header;
             for (const line of lines) {
                 if ((buf + line + '\n').length > CHUNK_LIMIT) {
-                    await extra.reply(buf.trimEnd());
+                    await sendRawReply(sock, msg, extra, buf.trimEnd());
                     buf = '';
                 }
                 buf += line + '\n';
             }
-            if (buf.trim()) await extra.reply(buf.trimEnd() + footer);
+            if (buf.trim()) await sendRawReply(sock, msg, extra, buf.trimEnd() + footer);
         }
+        await safeReact(extra, '✅');
     }
 };

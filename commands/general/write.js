@@ -16,7 +16,7 @@ const crypto = require('crypto');
 const sharp  = require('sharp');
 const webp   = require('node-webpmux');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
-const { getTempDir, deleteTempFile } = require('../../utils/tempManager');
+const { getTempDir, deleteTempFile } = require('../../utils/runtime/tempManager');
 const database = require('../../database');
 
 // ─── ffmpeg resolver (used only for animated stickers/video) ────────────────

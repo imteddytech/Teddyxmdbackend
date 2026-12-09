@@ -1,16 +1,59 @@
 const axios = require('axios');
+const dns = require('node:dns').promises;
+const net = require('node:net');
 
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
-const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB
+const MAX_FILE_SIZE = 25 * 1024 * 1024; // 25MB
+
+function isPrivateAddress(address) {
+    if (net.isIPv4(address)) {
+        const octets = address.split('.').map(Number);
+        return octets[0] === 10 || octets[0] === 127 ||
+            (octets[0] === 169 && octets[1] === 254) ||
+            (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+            (octets[0] === 192 && octets[1] === 168) || octets[0] === 0;
+    }
+    if (net.isIPv6(address)) {
+        const normalized = address.toLowerCase();
+        return normalized === '::1' || normalized === '::' ||
+            normalized.startsWith('fc') || normalized.startsWith('fd') ||
+            /^(fe[89ab]):/.test(normalized);
+    }
+    return false;
+}
+
+async function assertSafeUrl(rawUrl) {
+    let parsed;
+    try {
+        parsed = new URL(rawUrl);
+    } catch (_) {
+        throw new Error('Invalid URL format.');
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+        throw new Error('Only HTTP and HTTPS URLs are allowed.');
+    }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname === 'metadata.google.internal') {
+        throw new Error('Private and local destinations are not allowed.');
+    }
+    const addresses = net.isIP(hostname)
+        ? [hostname]
+        : (await dns.lookup(hostname, { all: true })).map(result => result.address);
+    if (!addresses.length || addresses.some(isPrivateAddress)) {
+        throw new Error('Private and local destinations are not allowed.');
+    }
+    return parsed.toString();
+}
 
 module.exports = {
     name: 'fetch',
-    aliases: ['get', 'browse', 'request'],
+    aliases: ['get', 'browse', 'request', 'curl'],
     category: 'tools',
     description: 'Fetch/send a request to a URL using any HTTP method',
     usage: '.fetch [method] <url> [json body]\n' +
            'e.g. .fetch https://example.com\n' +
            '     .fetch POST https://api.example.com/x {"key":"value"}',
+    ownerOnly: false,
 
     async execute(sock, msg, args, extra) {
         try {
@@ -32,7 +75,7 @@ module.exports = {
                 rest = rest.slice(1);
             }
 
-            const url = rest.shift();
+            let url = rest.shift();
             if (!url) {
                 return await sock.sendMessage(extra.from, {
                     text: "❌ Please provide a valid URL to fetch."
@@ -40,10 +83,10 @@ module.exports = {
             }
 
             try {
-                new URL(url);
+                url = await assertSafeUrl(url);
             } catch (urlError) {
                 return await sock.sendMessage(extra.from, {
-                    text: "❌ Invalid URL format. Please provide a valid URL."
+                    text: `❌ ${urlError.message}`
                 }, { quoted: msg });
             }
 
@@ -70,8 +113,9 @@ module.exports = {
                 data,
                 responseType: 'arraybuffer',
                 timeout: 70000,
-                maxContentLength: Infinity,
-                maxBodyLength: Infinity,
+                maxContentLength: MAX_FILE_SIZE,
+                maxBodyLength: 2 * 1024 * 1024,
+                maxRedirects: 3,
                 validateStatus: () => true, // handle non-2xx ourselves
                 headers: requestHeaders
             });

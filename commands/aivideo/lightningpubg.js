@@ -26,7 +26,7 @@ module.exports = {
         return sock.sendMessage(
           jid,
           {
-            text: `⚡ Lightning PUBG video\n\nUsage: ${prefix}lightningpubg <text>\nMaximum: 25 characters\nExample: ${prefix}lightningpubg ${database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA'}`,
+            text: `⚡ Lightning PUBG video\n\nUsage: ${prefix}lightningpubg <text>\nMaximum: 25 characters\nExample: ${prefix}lightningpubg ${database.getBotSetting('botName') || 'JUNE-X'}`,
           },
           { quoted: msg },
         );

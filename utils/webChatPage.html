@@ -152,6 +152,9 @@
   .avatar{width:38px;height:38px;border-radius:50%;object-fit:cover;flex:none;border:1px solid var(--border);display:block;background:rgba(0,255,224,.08)}
   .avatar-fallback{display:flex;align-items:center;justify-content:center;color:var(--cyan);font-weight:600;font-size:.85rem;font-family:'JetBrains Mono',monospace}
   .avatar.sm{width:34px;height:34px}
+  /* Status ring, like WhatsApp: green while unseen, grey once viewed. */
+  .avatar.has-status{box-shadow:0 0 0 2px var(--bg),0 0 0 4px #25d366;cursor:pointer}
+  .avatar.has-status.seen{box-shadow:0 0 0 2px var(--bg),0 0 0 4px rgba(255,255,255,.22)}
   .unread{background:var(--cyan);color:#03060c;font-size:.6rem;font-weight:700;border-radius:20px;padding:1px 7px;flex:none;font-family:'JetBrains Mono',monospace;align-self:center}
   #main{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
   #chat-head{padding:12px 18px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:2px;background:var(--panel)}
@@ -199,7 +202,32 @@
   .media-img{max-width:260px;max-height:300px;border-radius:8px;display:block;cursor:pointer;border:1px solid var(--border)}
   .media-video{display:block;width:100%;max-width:300px;min-height:180px;background:#000;border-radius:8px;border:1px solid var(--border)}
   .media-audio{max-width:280px;display:block}
+  /* Stickers sit bare on the wallpaper like WhatsApp: no bubble, no frame, ~150px. */
+  .bubble.sticker{background:transparent!important;border:0!important;padding:0;max-width:78%}
+  .bubble.sticker .sender{margin-bottom:3px}
+  .media.sticker{margin:0}
+  .media-img.sticker-img{max-width:150px;max-height:150px;border:0;border-radius:0;background:transparent}
+  .bubble.sticker .quote{background:rgba(0,0,0,.3);max-width:100%;margin-bottom:4px}
+  .bubble.sticker .ts{background:rgba(0,0,0,.45);border-radius:9px;padding:1px 7px;width:max-content;margin-left:auto;margin-top:2px}
+  @media (min-width:720px){ .media-img.sticker-img{max-width:176px;max-height:176px} }
   .wave{display:flex;align-items:flex-end;gap:2px;height:28px;margin-bottom:4px;min-width:200px;cursor:pointer;touch-action:manipulation}
+  /* Voice note: one compact row — play, waveform, length — like WhatsApp's player. */
+  .voice-row{display:flex;align-items:center;gap:8px;width:min(238px,72vw);padding:0}
+  .voice-play{flex:none;width:28px;height:28px;border-radius:50%;border:0;cursor:pointer;
+    background:var(--cyan);color:#04121a;font-size:.66rem;line-height:1;display:flex;align-items:center;justify-content:center;
+    transition:transform .12s}
+  .voice-play:active{transform:scale(.94)}
+  /* Drag to scrub: pan-y keeps vertical scrolling working while horizontal drags seek. */
+  .voice-wave{flex:1;height:18px;margin:0;min-width:0;gap:2px;align-items:center;position:relative;
+    touch-action:pan-y;user-select:none;-webkit-user-select:none}
+  .voice-wave span{border-radius:1px;opacity:.55;min-height:2px;pointer-events:none}
+  .voice-wave span.played{opacity:1}
+  .voice-dot{position:absolute;top:50%;width:9px;height:9px;border-radius:50%;background:var(--cyan);
+    transform:translate(-50%,-50%);pointer-events:none;box-shadow:0 0 0 2px rgba(3,6,12,.55);transition:left .06s linear}
+  .voice-time{flex:none;font-size:.62rem;color:var(--muted);font-family:'JetBrains Mono',monospace;min-width:26px;text-align:right}
+  .voice-speed{flex:none;border:0;cursor:pointer;font-size:.6rem;font-weight:600;font-family:'JetBrains Mono',monospace;
+    padding:3px 8px;border-radius:12px;background:rgba(255,255,255,.14);color:var(--text);line-height:1}
+  .voice-speed.active{background:var(--cyan);color:#04121a}
   .wave span{flex:1;background:var(--muted);border-radius:2px;min-height:3px;opacity:.7}
   .wave span.played{background:var(--cyan);opacity:1}
   .doc-card{display:flex;align-items:center;gap:10px;background:rgba(0,0,0,.3);border:1px solid var(--border);border-radius:8px;padding:10px 12px;text-decoration:none;color:var(--text);max-width:280px}
@@ -704,6 +732,14 @@ async function loadChats() {
     const changed = JSON.stringify(next) !== JSON.stringify(state.chats);
     state.chats = next;
     if (changed) state.chatsDirty = true;
+    // Saved names land a little after the first connect (contact snapshot), so keep
+    // the open chat's header in step when its name improves.
+    const open = next.find((c) => c.jid === state.currentJid);
+    if (open && open.name && open.name !== state.currentName) {
+      state.currentName = open.name;
+      const title = $('chat-title');
+      if (title) title.textContent = open.name;
+    }
     if (!state.chatsDirty || state.filter.trim()) return;
     // The 5-second refresh must not rebuild rows under a finger or hide a revealed row.
     if (state.swiping || document.querySelector('.swipe-wrap.open-left, .swipe-wrap.open-right')) return;
@@ -744,6 +780,16 @@ function drawChatItems(list, chats, emptyText) {
     const item = el('div', 'chat-item' + (c.jid === state.currentJid ? ' active' : ''));
     const av = el('span', 'avatar');
     setAvatar(av, c.jid, c.name || c.number);
+    if (c.status) {
+      av.classList.add('has-status');
+      if (!c.status.unread) av.classList.add('seen');
+      av.title = c.status.unread ? 'view status' : 'status seen';
+      // Tap the ring, not the name, to watch the status — same as WhatsApp.
+      av.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openStatusViewer(c.status.sender, c.name);
+      });
+    }
     const col = el('div', 'chat-col');
     const row1 = el('div', 'row1');
     row1.appendChild(el('span', 'name', c.isGroup ? '👥 ' + c.name : c.name));
@@ -866,6 +912,19 @@ function openChat(jid, name, isGroup) {
   $('chat-title').textContent = state.currentName;
   $('chat-sub').textContent = jid.endsWith('@s.whatsapp.net') ? '+' + jid.split('@')[0] : '';
   setAvatar($('head-avatar'), jid, state.currentName);
+  // The chat header keeps the status ring too, and it opens the status the same way.
+  {
+    const head = $('head-avatar');
+    head.classList.remove('has-status', 'seen');
+    const row = (state.chats || []).find((c) => c.jid === jid);
+    if (row && row.status) {
+      head.classList.add('has-status');
+      if (!row.status.unread) head.classList.add('seen');
+      head.onclick = (ev) => { ev.stopPropagation(); openStatusViewer(row.status.sender, state.currentName); };
+    } else {
+      head.onclick = null;
+    }
+  }
   $('chat-presence').textContent = '';
   $('chat-presence').className = '';
   setReply(null);
@@ -892,6 +951,8 @@ function closeChat() {
   $('chat-sub').textContent = 'recent chats appear here as the bot sees messages';
   $('chat-presence').textContent = '';
   $('head-avatar').textContent = '';
+  $('head-avatar').classList.remove('has-status', 'seen');
+  $('head-avatar').onclick = null;
   $('in-search').hidden = true;
   setComposerEnabled();
 }
@@ -905,6 +966,9 @@ function renderPresence() {
   else if (state.presence === 'available') { pc.textContent = 'online'; pc.className = 'online'; }
   else if (state.lastSeen) { pc.textContent = 'last seen ' + fmtLastSeen(state.lastSeen); pc.className = ''; }
   else { pc.textContent = ''; pc.className = ''; }
+  // WhatsApp swaps the number line for the presence line rather than stacking both.
+  const sub = $('chat-sub');
+  if (sub) sub.hidden = !!pc.textContent;
 }
 
 /* ── typing indicators (outgoing) ──────────────────────────────────────── */
@@ -1075,7 +1139,8 @@ function attachSwipeReply(row, bubble, m) {
 function renderRow(m, cont) {
   const row = el('div', 'msg-row ' + (m.fromMe ? 'me' : 'them') + (cont ? ' cont' : ''));
   if (m.id) row.setAttribute('data-msg-id', m.id);
-  const bubble = el('div', 'bubble' + (m.deleted ? ' deleted' : '') + (m.notice ? ' notice' : ''));
+  const stickerOnly = !!m.media && m.media.kind === 'sticker' && !m.deleted;
+  const bubble = el('div', 'bubble' + (m.deleted ? ' deleted' : '') + (m.notice ? ' notice' : '') + (stickerOnly ? ' sticker' : ''));
   attachSwipeReply(row, bubble, m);
   if (!m.fromMe && state.currentIsGroup && m.sender && !cont) {
     bubble.appendChild(el('div', 'sender', m.pushName || m.sender.split('@')[0]));
@@ -1084,7 +1149,7 @@ function renderRow(m, cont) {
   if (m.quoted) {
     const q = el('div', 'quote');
     q.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(m.quoted.id); });
-    q.appendChild(el('div', 'quote-name', m.quoted.pushName || (m.quoted.sender || '').split('@')[0] || '…'));
+    q.appendChild(el('div', 'quote-name', m.quoted.fromMe ? 'You' : (m.quoted.pushName || (m.quoted.sender || '').split('@')[0] || '…')));
     q.appendChild(el('div', 'quote-text', m.quoted.text || MEDIA_LABELS_UI[m.quoted.mediaKind] || ''));
     bubble.appendChild(q);
   }
@@ -1148,10 +1213,11 @@ function actionsBar(m, bubble) {
 }
 
 function renderMedia(m) {
-  const mediaBox = el('div', 'media');
+  const isSticker = m.media.kind === 'sticker';
+  const mediaBox = el('div', 'media' + (isSticker ? ' sticker' : ''));
   const src = mediaSrc(m);
-  if (m.media.kind === 'image' || m.media.kind === 'sticker') {
-    const img = el('img', 'media-img');
+  if (m.media.kind === 'image' || isSticker) {
+    const img = el('img', 'media-img' + (isSticker ? ' sticker-img' : ''));
     img.src = src;
     img.alt = m.media.fileName || 'image';
     img.addEventListener('click', (ev) => { ev.stopPropagation(); window.open(src, '_blank'); });
@@ -1193,69 +1259,139 @@ function renderMedia(m) {
 let activeVoice = null;
 
 function renderVoice(m) {
-  const box = el('div', 'media');
+  const box = el('div', 'media voice');
   const bars = m.media.waveform && m.media.waveform.length ? m.media.waveform : null;
-  const audio = el('audio', 'media-audio');
-  audio.controls = true;
+  const audio = el('audio');
   audio.preload = 'metadata';
   audio.src = mediaSrc(m);
+  audio.hidden = true;
 
   // Some recordings report Infinity/NaN duration until fully buffered; fall back
   // to the length WhatsApp sent with the message.
   const knownSecs = Number(m.media.seconds) || 0;
   const hasRealDuration = () => isFinite(audio.duration) && audio.duration > 0;
   const durationOf = () => (hasRealDuration() ? audio.duration : knownSecs);
+  const fmtSecs = (sec) => {
+    const t = Math.max(0, Math.round(Number(sec) || 0));
+    return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0');
+  };
+
+  const row = el('div', 'voice-row');
+  const playBtn = el('button', 'voice-play', '▶');
+  playBtn.type = 'button';
+  playBtn.title = 'play voice note';
+  const timeEl = el('span', 'voice-time', fmtSecs(knownSecs));
+  // Playback speed, like WhatsApp's 1× pill.
+  const speedBtn = el('button', 'voice-speed', '1\u00d7');
+  speedBtn.type = 'button';
+  speedBtn.title = 'playback speed';
+  const RATES = [1, 1.5, 2];
+  let rateIdx = 0;
+  speedBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    rateIdx = (rateIdx + 1) % RATES.length;
+    audio.playbackRate = RATES[rateIdx];
+    speedBtn.textContent = String(RATES[rateIdx]).replace('.0', '') + '\u00d7';
+    speedBtn.classList.toggle('active', rateIdx > 0);
+  });
 
   let wave = null;
   let spans = [];
+  let dot = null;
   let frame = 0;
   const paint = () => {
-    if (!spans.length) return;
     const dur = durationOf();
     const ratio = dur > 0 ? Math.min(1, Math.max(0, audio.currentTime / dur)) : 0;
-    const lit = ratio * spans.length;
-    for (let i = 0; i < spans.length; i++) spans[i].classList.toggle('played', i < lit);
+    if (spans.length) {
+      const lit = ratio * spans.length;
+      for (let i = 0; i < spans.length; i++) spans[i].classList.toggle('played', i < lit);
+    }
+    if (dot) dot.style.left = Math.round(ratio * 100) + '%';
+    // WhatsApp shows the remaining length while it plays.
+    timeEl.textContent = fmtSecs(audio.paused && !audio.currentTime ? dur : (dur - audio.currentTime));
   };
   // Smooth progress while playing (timeupdate alone only fires ~4x/second).
   const loop = () => {
     paint();
     frame = audio.paused ? 0 : requestAnimationFrame(loop);
   };
+  const setIcon = () => { playBtn.textContent = audio.paused ? '▶' : '❚❚'; };
 
   if (bars) {
-    wave = el('div', 'wave');
-    wave.title = 'Tap to seek';
+    wave = el('div', 'wave voice-wave');
+    wave.title = 'drag to seek';
+    dot = el('span', 'voice-dot');
     for (const v of bars) {
       const bar = el('span');
-      bar.style.height = Math.max(3, Math.round((v / 99) * 28)) + 'px';
+      bar.style.height = Math.max(2, Math.round((v / 99) * 18)) + 'px';
       wave.appendChild(bar);
     }
     spans = Array.from(wave.children);
-    wave.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      if (!hasRealDuration()) { audio.play().catch(() => {}); return; }
+    wave.appendChild(dot);
+
+    // Seek by pressing and dragging anywhere on the wave, as WhatsApp does.
+    const seekTo = (clientX) => {
       const rect = wave.getBoundingClientRect();
-      const f = Math.min(1, Math.max(0, (ev.clientX - rect.left) / (rect.width || 1)));
-      audio.currentTime = f * audio.duration;
+      const f = Math.min(1, Math.max(0, (clientX - rect.left) / (rect.width || 1)));
+      const dur = hasRealDuration() ? audio.duration : knownSecs;
+      if (dur > 0) {
+        try { audio.currentTime = Math.min(dur - 0.01, f * dur); } catch (_) {}
+      }
       paint();
-      audio.play().catch(() => {});
+      return f;
+    };
+    let scrubbing = false, resumeAfter = false;
+    wave.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      scrubbing = true;
+      resumeAfter = !audio.paused;
+      if (resumeAfter) audio.pause();
+      // A first touch before metadata: play briefly so the duration becomes known.
+      if (!hasRealDuration()) audio.play().then(() => audio.pause()).catch(() => {});
+      try { wave.setPointerCapture(ev.pointerId); } catch (_) {}
+      seekTo(ev.clientX);
     });
+    wave.addEventListener('pointermove', (ev) => {
+      if (!scrubbing) return;
+      ev.stopPropagation();
+      seekTo(ev.clientX);
+    });
+    const endScrub = (ev) => {
+      if (!scrubbing) return;
+      scrubbing = false;
+      try { wave.releasePointerCapture(ev.pointerId); } catch (_) {}
+      if (resumeAfter) audio.play().catch(() => {});
+      else paint();
+    };
+    wave.addEventListener('pointerup', endScrub);
+    wave.addEventListener('pointercancel', endScrub);
   }
 
+  playBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (audio.paused) audio.play().catch(() => {});
+    else audio.pause();
+  });
   audio.addEventListener('play', () => {
     if (activeVoice && activeVoice !== audio) activeVoice.pause();
     activeVoice = audio;
+    setIcon();
     if (!frame) frame = requestAnimationFrame(loop);
   });
-  audio.addEventListener('pause', paint);
-  audio.addEventListener('ended', () => { audio.currentTime = 0; paint(); });
+  audio.addEventListener('pause', () => { setIcon(); paint(); });
+  audio.addEventListener('ended', () => { audio.currentTime = 0; setIcon(); paint(); });
   for (const ev of ['timeupdate', 'seeked', 'loadedmetadata', 'durationchange']) {
     audio.addEventListener(ev, paint);
   }
 
-  if (wave) box.appendChild(wave);
+  row.appendChild(playBtn);
+  if (wave) row.appendChild(wave);
+  row.appendChild(timeEl);
+  row.appendChild(speedBtn);
+  box.appendChild(row);
   box.appendChild(audio);
-  if (m.media.seconds) box.appendChild(el('div', 'poll-meta', '🎙️ ' + m.media.seconds + 's'));
+  paint();
   return box;
 }
 
@@ -1929,14 +2065,30 @@ function renderUpdates() {
 const sv = { sender: null, items: [], index: 0 };
 const SV_IMAGE_MS = 6000;
 const SV_VIDEO_MS = 30000;
-const SV_MEDIA_RE = /Photo|Video|GIF|🖼|📷|🎥|🎞/i;
+const SV_MEDIA_RE = /Photo|Video|GIF|🖼|📷|🎥|🎞/i;   // "Video note" matches Video
 let svTimer = null;
+
+// WhatsApp labels statuses by age ("8h"), not by clock time.
+function fmtAge(ts) {
+  if (!ts) return '';
+  const mins = Math.floor((Date.now() - ts) / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return mins + 'm';
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return hours + 'h';
+  return fmtTime(ts);
+}
 
 function splitStatusText(text) {
   const t = String(text || '');
   if (!SV_MEDIA_RE.test(t)) return { isMedia: false, isVideo: false, caption: '' };
   const isVideo = /Video|🎥|🎞/i.test(t);
-  const caption = t.replace(/^\s*(🖼️?|📷|🎥|🎞️?)?\s*(Photo|Video|GIF)\s*:?\s*/i, '').trim();
+  // Strip the leading emoji + "Video:"/"Video note"/"Photo" label the server
+  // prepends, whatever emoji it used, and keep only the real caption.
+  const caption = t
+    .replace(/^[\s\p{Extended_Pictographic}\uFE0F]*/u, '')
+    .replace(/^(Photo|Video note|Video|GIF|Audio|Sticker|Document)\s*:?\s*/i, '')
+    .trim();
   return { isMedia: true, isVideo, caption };
 }
 
@@ -1972,6 +2124,7 @@ function closeStatusViewer() {
   sv.items = [];
   sv.sender = null;
   loadUpdates();
+  loadChats(); // the ring goes grey the moment the status is watched
 }
 
 function nextStatus() { sv.index++; showStatusItem(); }
@@ -1993,7 +2146,7 @@ function showStatusItem() {
     progress.appendChild(seg);
   });
 
-  $('sv-time').textContent = it.ts ? fmtTime(it.ts) : '';
+  $('sv-time').textContent = it.ts ? fmtAge(it.ts) : '';
   const content = $('sv-content');
   content.textContent = '';
   const caption = $('sv-caption');
@@ -2098,6 +2251,21 @@ const NC_ICONS = {
 };
 const NC_ACTIONS = [['New group', 'group'], ['New contact', 'contact'], ['New community', 'community'], ['New broadcast', 'broadcast']];
 
+// Native bot chat: WhatsApp addresses Meta AI as a bot JID, not a phone number.
+const META_AI_JID = '867051314767696@bot';
+function metaAiRow() {
+  const row = el('div', 'nc-row');
+  const ico = el('span', 'nc-ico');
+  ico.innerHTML = NC_ICONS.contact;
+  row.appendChild(ico);
+  const text = el('div', 'nc-text');
+  text.appendChild(el('div', 'nc-name', 'Meta AI'));
+  text.appendChild(el('div', 'nc-sub', 'Ask Meta AI anything'));
+  row.appendChild(text);
+  row.addEventListener('click', () => { closeNewChatDialog(); openChat(META_AI_JID, 'Meta AI', false); });
+  return row;
+}
+
 function ncPersonRow(c) {
   const row = el('div', 'nc-row');
   const av = el('span', 'nc-av');
@@ -2197,6 +2365,12 @@ function renderNewChat() {
     const card = el('div', 'nc-card');
     for (const [label, key] of NC_ACTIONS) card.appendChild(ncActionRow(label, key));
     body.appendChild(card);
+
+  if (!q || 'meta ai'.includes(q)) {
+    const aiCard = el('div', 'nc-card');
+    aiCard.appendChild(metaAiRow());
+    body.appendChild(aiCard);
+  }
 
     const frequent = frequentList().slice(0, 5);
     if (frequent.length) {

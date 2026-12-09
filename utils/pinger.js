@@ -134,7 +134,7 @@ async function pingOnce(url) {
             method: 'GET',
             redirect: 'follow',
             signal: AbortSignal.timeout(PING_TIMEOUT_MS),
-            headers: { 'User-Agent': 'TEDDY-XMD-ULTRA-Ultra-Pinger/3.0 (+keep-alive)' },
+            headers: { 'User-Agent': 'TEDDY-XMD-ULTRA-Pinger/3.0 (+keep-alive)' },
         });
         try { res.body?.cancel?.(); } catch (_) { /* body may already be closed */ }
         const latencyMs = Date.now() - startedAt;

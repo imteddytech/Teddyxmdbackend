@@ -1,229 +1,153 @@
-/**
- * YTMP4 Command — powered by TKM API
- */
-
 const yts = require('yt-search');
-const axios = require('axios');
-const fs = require('fs');
-const path = require('path');
-const { sendButtons } = require('gifted-btns');
-const database = require('../../database');
+const APIs = require('../../utils/ai/api');
 
-const RETRY_DELAY = 3000;
+const fetchAudio = async (videoUrl) => {
+    const result = await APIs.getSupremeYouTubeAudioByUrl(videoUrl);
+    if (result && result.download) return result;
+    throw new Error('audio: no download URL returned');
+};
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+const fetchVideo = async (videoUrl) => {
+    const result = await APIs.getSupremeYouTubeVideoByUrl(videoUrl);
+    if (result && result.download) return result;
+    throw new Error('video: no download URL returned');
+};
 
-function extractButtonResponseId(msg) {
-    return (
-        msg.message?.buttonsResponseMessage?.selectedButtonId ||
-        msg.message?.templateButtonReplyMessage?.selectedId ||
-        msg.message?.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson ||
-        null
-    );
-}
-
-function getResponseSender(msg) {
-    return msg.key?.participant || msg.key?.remoteJid;
-}
-
-async function withRetry(fn, retries = 3, delayMs = RETRY_DELAY) {
-    let lastErr;
-    for (let i = 0; i < retries; i++) {
+// Tries each source link until one sends successfully. Returns true on success.
+const sendWithFallback = async (sock, chatId, msg, sources, buildContent) => {
+    for (const src of sources) {
         try {
-            return await fn();
+            await sock.sendMessage(chatId, buildContent(src), { quoted: msg });
+            return true;
         } catch (e) {
-            lastErr = e;
-            const isBusy = e.message?.toLowerCase().includes('busy') ||
-                           e.message?.toLowerCase().includes('try again');
-            if (i < retries - 1 && isBusy) {
-                await new Promise(r => setTimeout(r, delayMs));
-            } else if (!isBusy) {
-                throw e;
-            }
+            continue;
         }
     }
-    throw lastErr;
-}
-
-async function searchYouTube(query) {
-    return withRetry(async () => {
-        const result = await yts(`${query} official`);
-        if (!result?.videos?.length) throw new Error('No results found');
-        return result.videos[0];
-    });
-}
-
-async function downloadVideo(videoUrl) {
-    return withRetry(async () => {
-        // TKM API only
-        const response = await axios.get(
-            `https://apissupreme.vercel.app/media/ytmp4?apikey=supreme&url=${encodeURIComponent(videoUrl)}`,
-            { timeout: 60000 }
-        );
-        
-        if (!response.data?.status) {
-            throw new Error('TKM API failed to fetch video');
-        }
-        
-        return {
-            result: response.data.downloadUrl,
-            title: response.data.title,
-        };
-    });
-}
-
-function getVideoButtons(videoId, dateNow) {
-    const prefix = database.getBotSetting('prefix') || '.';
-    return [
-        { id: `${prefix}video_${videoId}_${dateNow}`,    text: '🎬 Video' },
-        { id: `${prefix}videodoc_${videoId}_${dateNow}`, text: '📄 Video Document' },
-    ];
-}
-
-// ── Module ────────────────────────────────────────────────────────────────────
+    return false;
+};
 
 module.exports = {
     name: 'video2',
-    aliases: ['ytvideo2', 'mp42', 'ytv2'],
+    aliases: ['ytboth', 'mp3mp4'],
     category: 'media',
-    description: 'Search and download YouTube videos as MP4',
-    usage: '.ytmp4 <video name>',
+    description: 'Download both MP3 and MP4 from YouTube',
+    usage: '.video2 <video name or URL>',
 
     async execute(sock, msg, args, extra) {
-        if (!args.length) {
-            return extra.reply(
-                `🎬 *YouTube Video Downloader*\n\n` +
-                `*Usage:*\n` +
-                `• \`.ytmp4 not like us\` — search + download\n` +
-                `• Reply to a message with \`.ytmp4\` — use replied text as query`
-            );
-        }
-
-        let query = args.join(' ').trim();
-
-        if (!query) {
-            const quoted = extra?.quoted;
-            query = quoted?.conversation || quoted?.extendedTextMessage?.text || '';
-        }
-
-        if (!query) {
-            return extra.reply('🎬 Provide a video name.\nExample: `.ytmp4 Not Like Us`');
-        }
-
-        if (query.length > 100) {
-            return extra.reply('📝 Video name too long! Max 100 chars.');
-        }
-
-        const from = extra.from;
-        await sock.sendMessage(from, { react: { text: '🎥', key: msg.key } });
-
-        // Step 1: Search YouTube
-        let video;
         try {
-            video = await searchYouTube(query);
-        } catch (e) {
-            console.error('[ytmp4] search error:', e.message);
-            return extra.reply(`❌ Search failed: ${e.message}`);
-        }
+            const chatId = extra.from;
+            const searchQuery = args.join(' ').trim();
 
-        const dateNow = Date.now();
-        const prefix = database.getBotSetting('prefix') || '.';
-        const originalSender = msg.key.participant || msg.key.remoteJid;
-
-        // Step 2: Send format selection buttons
-        await sendButtons(sock, from, {
-            title: `🎬 VIDEO DOWNLOADER`,
-            text:
-                `⿻ *Title:* ${video.title}\n` +
-                `⿻ *Duration:* ${video.timestamp || 'N/A'}\n` +
-                `⿻ *Views:* ${video.views?.toLocaleString() ?? 'N/A'}\n` +
-                `⿻ *Channel:* ${video.author?.name || 'N/A'}\n` +
-                `⿻ *Link:* ${video.url}\n\n` +
-                `*Select download format:*`,
-            footer: `Made by ${database.getBotSetting('botName')}`,
-            buttons: getVideoButtons(video.videoId, dateNow),
-        }, { quoted: msg });
-
-        await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-
-        // Step 3: Listen for button responses — persistent, no expiry, multi-tap
-        const handleResponse = async (event) => {
-            const messageData = event.messages[0];
-            if (!messageData?.message) return;
-
-            const selectedButtonId = extractButtonResponseId(messageData);
-            if (!selectedButtonId) return;
-            if (!selectedButtonId.includes(`_${dateNow}`)) return;
-            if (messageData.key?.remoteJid !== from) return;
-
-            const responseSender = getResponseSender(messageData);
-            if (from.endsWith('@g.us') && responseSender !== originalSender) return;
-
-            // ✅ No sock.ev.off — listener stays alive for repeated taps
-            await sock.sendMessage(from, { react: { text: '⬇️', key: msg.key } });
-
-            // Step 4: Download & send
-            try {
-                const buttonType = selectedButtonId
-                    .replace(prefix, '')
-                    .split('_')[0];
-
-                const apiData = await downloadVideo(video.url);
-
-                const tempDir = path.join(__dirname, 'temp');
-                if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir);
-                const filePath = path.join(tempDir, `video_${dateNow}.mp4`);
-
-                const videoStream = await axios({
-                    method: 'get',
-                    url: apiData.result,
-                    responseType: 'stream',
-                    timeout: 600000,
-                });
-
-                const writer = fs.createWriteStream(filePath);
-                videoStream.data.pipe(writer);
-                await new Promise((resolve, reject) => {
-                    writer.on('finish', resolve);
-                    writer.on('error', reject);
-                });
-
-                if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
-                    throw new Error('Download failed — file is empty');
-                }
-
-                const title = apiData.title || video.title || 'YouTube Video';
-                const cleanTitle = title.replace(/[^\w\s.-]/gi, '').substring(0, 100);
-
-                if (buttonType === 'video') {
-                    await sock.sendMessage(from, {
-                        video: { url: filePath },
-                        mimetype: 'video/mp4',
-                        caption: `🎬 ${title}`,
-                    }, { quoted: messageData });
-
-                } else if (buttonType === 'videodoc') {
-                    await sock.sendMessage(from, {
-                        document: { url: filePath },
-                        mimetype: 'video/mp4',
-                        fileName: `${cleanTitle}.mp4`,
-                        caption: `🎬 ${title}\n\n> Downloaded via ${database.getBotSetting('botName')}`,
-                    }, { quoted: messageData });
-                }
-
-                if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-                await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-
-            } catch (error) {
-                console.error('[ytmp4] download error:', error.message);
-                await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(from, {
-                    text: `🚫 Error: ${error.message}\n\n_Try again later._`,
-                }, { quoted: messageData });
+            if (!searchQuery) {
+                return await sock.sendMessage(chatId, {
+                    text: '📥 Please provide a video name or YouTube URL.'
+                }, { quoted: msg });
             }
-        };
 
-        sock.ev.on('messages.upsert', handleResponse);
-        // ✅ No setTimeout — listener persists until bot restarts
-    },
+            await sock.sendMessage(chatId, {
+                react: { text: '📥', key: msg.key }
+            });
+
+            const isUrl = searchQuery.startsWith('http://') || searchQuery.startsWith('https://');
+            let videoUrl = searchQuery;
+            let title = null;
+
+            // --- Metadata extraction (yts, best-effort) ---
+            if (!isUrl) {
+                const { videos } = await yts(searchQuery);
+                if (!videos || videos.length === 0) {
+                    return await sock.sendMessage(chatId, {
+                        text: '❌ No videos found for that search.'
+                    }, { quoted: msg });
+                }
+                const found = videos[0];
+                videoUrl = found.url;
+                title = found.title;
+            } else {
+                try {
+                    const ytId = APIs.extractYouTubeId(videoUrl);
+                    if (ytId) {
+                        const result = await yts({ videoId: ytId });
+                        if (result && result.title) {
+                            title = result.title;
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            // --- Fetch MP3 + MP4 links in parallel ---
+            const [audioRes, videoRes] = await Promise.allSettled([
+                fetchAudio(videoUrl),
+                fetchVideo(videoUrl)
+            ]);
+
+            const audioData = audioRes.status === 'fulfilled' ? audioRes.value : null;
+            const videoData = videoRes.status === 'fulfilled' ? videoRes.value : null;
+
+            if (!audioData && !videoData) {
+                return await sock.sendMessage(chatId, {
+                    text: '❌ Failed to fetch audio and video. Please try again later.'
+                }, { quoted: msg });
+            }
+
+            const finalTitle = title || videoData?.title || audioData?.title || 'Unknown Title';
+            const safeTitle = finalTitle.replace(/[^\w\s\-()]/g, '').trim() || 'media';
+
+            await sock.sendMessage(chatId, { text: `_${finalTitle}_` });
+
+            const failed = [];
+
+            // --- Send MP4 (inline video, document fallback) ---
+            if (videoData) {
+                const vSources = [...new Set([videoData.download, videoData.fallback].filter(Boolean))];
+
+                let ok = await sendWithFallback(sock, chatId, msg, vSources, (src) => ({
+                    video: { url: src },
+                    mimetype: 'video/mp4',
+                    fileName: `${safeTitle}.mp4`,
+                    caption: `_${finalTitle}_`
+                }));
+
+                if (!ok) {
+                    ok = await sendWithFallback(sock, chatId, msg, vSources, (src) => ({
+                        document: { url: src },
+                        mimetype: 'video/mp4',
+                        fileName: `${safeTitle}.mp4`
+                    }));
+                }
+
+                if (!ok) failed.push('video');
+            } else {
+                failed.push('video');
+            }
+
+            // --- Send MP3 (playable audio) ---
+            if (audioData) {
+                const aSources = [...new Set([audioData.download, audioData.fallback].filter(Boolean))];
+
+                const ok = await sendWithFallback(sock, chatId, msg, aSources, (src) => ({
+                    audio: { url: src },
+                    mimetype: 'audio/mpeg',
+                    fileName: `${safeTitle}.mp3`,
+                    ptt: false
+                }));
+
+                if (!ok) failed.push('audio');
+            } else {
+                failed.push('audio');
+            }
+
+            if (failed.length) {
+                await sock.sendMessage(chatId, {
+                    text: `⚠️ Could not send: ${failed.join(' & ')}.`
+                }, { quoted: msg });
+            }
+
+        } catch (error) {
+            console.error('Error in video2 command:', error);
+            await sock.sendMessage(msg.key.remoteJid, {
+                text: '❌ Download failed. Please try again later.'
+            }, { quoted: msg });
+        }
+    }
 };

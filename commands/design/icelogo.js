@@ -2,7 +2,7 @@ const { createCanvas } = require('@napi-rs/canvas');
 const database = require('../../database');
 
 function getBotName() {
-  return database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA-Ultra';
+  return database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA';
 }
 
 function getFooter() {
@@ -116,7 +116,7 @@ async function generateIceLogo(text) {
   // Add frozen border
   drawFrozenBorder(ctx, width, height);
 
-  // Add TEDDY-XMD-ULTRA signature
+  // Add June-X signature
   addSignature(ctx, width, height);
 
   addWatermark(ctx, width, height);
@@ -326,7 +326,7 @@ function drawIceCrystal(ctx, x, y, size) {
 }
 
 /**
- * Add TEDDY-XMD-ULTRA signature
+ * Add June-X signature
  */
 function addSignature(ctx, width, height) {
   ctx.save();

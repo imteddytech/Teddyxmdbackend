@@ -1,36 +1,14 @@
-const { loadCommands } = require('../../utils/commandLoader');
+const { loadCommands } = require('../../utils/commands/commandLoader');
 const { generateWAMessageFromContent } = require('@whiskeysockets/baileys');
-const { sendButtons } = require('gifted-btns');
-const { applyFont } = require('../../utils/fontConverter');
+const { sendButtons } = require('../../utils/teddyButtons');
+const { applyFont } = require('../../utils/text/fontConverter');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const axios = require('axios');
 const db = require('../../database');
 
 const MENU_SETTINGS_FILE = path.join(__dirname, '../../data/menuSettings.json');
-
-// Create fake contact for enhanced replies
-function createFakeContact(msg) {
-    const botName = db.getBotSetting('botName') || 'TEDDY-XMD-ULTRA';
-    const participantId = msg.key.participant || msg.key.remoteJid || '0';
-    const cleanId = String(participantId).split(':')[0].split('@')[0] || '0';
-
-    return {
-        key: {
-            participants: "0@s.whatsapp.net",
-            remoteJid: "0@s.whatsapp.net",
-            fromMe: false,
-            id: "TEDDY-XMD-ULTRA" + Math.random().toString(36).substring(2, 12).toUpperCase()
-        },
-        message: {
-            contactMessage: {
-                displayName: botName,
-                vcard: `BEGIN:VCARD\nVERSION:3.0\nN:Sy;Bot;;;\nFN:${botName}\nitem1.TEL;waid=${cleanId}:${cleanId}\nitem1.X-ABLabel:Phone\nEND:VCARD`
-            }
-        },
-        participant: "0@s.whatsapp.net"
-    };
-}
 
 const detectPlatform = () => {
   if (process.env.JHP_PLATFORM) return "🚴 𝗝.𝗛.𝗣";
@@ -64,10 +42,10 @@ function getMenuStyle() {
     const runtimeSettings = require('../../utils/settings');
     const fromStore = runtimeSettings.get('menuStyle');
     if (fromStore && fromStore !== '1') return fromStore;
-    if (!fs.existsSync(MENU_SETTINGS_FILE)) return fromStore || '4';
-    return JSON.parse(fs.readFileSync(MENU_SETTINGS_FILE, 'utf8')).menuStyle || fromStore || '1';
+    if (!fs.existsSync(MENU_SETTINGS_FILE)) return fromStore || '3';
+    return JSON.parse(fs.readFileSync(MENU_SETTINGS_FILE, 'utf8')).menuStyle || fromStore || '3';
   } catch {
-    return '4';
+    return '3';
   }
 }
 
@@ -115,10 +93,10 @@ const CATEGORY_LABELS = {
   textmaker: 'MAKER-CMD',
 };
 
-function buildMenuText(categories, extra, totalCount, speed) {
-  const prefix = db.getBotSetting('prefix');
-  const bot = db.getBotSetting('botName') || 'TEDDY-XMD-ULTRA-Ultra';
-  const ownerName = (Array.isArray(db.getOwnerNames()) ? db.getOwnerNames()[0] : db.getOwnerNames()) || 'Bot Owner';
+function buildMenuText(categories, extra, totalCount, speed, msg) {
+  const prefix = db.getBotSetting('prefix') || '.';
+  const bot = 'TEDDY-XMD-ULTRA';
+  const ownerName = (Array.isArray(db.getOwnerNames()) ? db.getOwnerNames()[0] : db.getOwnerNames()) || 'Teddy';
   const hostName = detectPlatform();
   const uptimeFormatted = formatUptime();
   const { getModeLabel } = require('../../utils/botMode');
@@ -128,94 +106,80 @@ function buildMenuText(categories, extra, totalCount, speed) {
   const systemUsedMemory = totalMemory - os.freemem();
   const readmore = String.fromCharCode(8206).repeat(4001);
   const ping = Number.isInteger(speed) ? `${speed}` : speed.toFixed(2);
+  const pushname = msg?.pushName || extra?.pushName || extra?.pushname || 'User';
+  const sender = extra?.sender || msg?.key?.participant || msg?.key?.remoteJid || '';
+  const senderTag = sender ? `@${String(sender).split('@')[0]}` : pushname;
+  const now = new Date();
+  const hour = now.getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const currentDateTime = now.toLocaleString('en-KE', { timeZone: 'Africa/Nairobi', dateStyle: 'medium', timeStyle: 'short' });
+  const moodEmoji = hour < 12 ? '🌅' : hour < 18 ? '☀️' : '🌙';
 
-  // Header display toggles, set with:
-  //   .setmenu <memory|uptime|plugins|progress> <on|off>
-  // Stored in SQLite by database.js. If the lookup fails for any reason we
-  // fall back to showing everything, which is the previous behaviour.
-  let show = {
-    showUptime: true,
-    showMemory: true,
-    showProgressBar: true,
-    showPluginCount: true,
-  };
-  try {
-    const db = require('../../database');
-    if (db.getMenuSettings) show = { ...show, ...db.getMenuSettings() };
-  } catch { /* keep defaults */ }
+  let show = { showUptime: true, showMemory: true, showProgressBar: true, showPluginCount: true };
+  try { if (db.getMenuSettings) show = { ...show, ...db.getMenuSettings() }; } catch {}
 
-  let menu =  `┏━━❐✧ *TEDDY-XMD ULTRA* ✧❐\n`;
-  menu += `┃✦ *Prefix:* ${prefix}\n`;
-  menu += `┃✦ *Owner:* ${ownerName}\n`;
-  menu += `┃✦ *Mode:* ${currentMode}\n`;
-  menu += `┃✦ *Platform:* ${hostName}\n`;
-  menu += `┃✦ *Speed:* ${ping} ms\n`;
-  if (show.showUptime) menu += `┃✦ *Uptime:* ${uptimeFormatted}\n`;
-  menu += `┃✦ *Version:* v${db.VERSION}\n`;
-  if (show.showMemory) menu += `┃✦ *Usage:* ${formatMemory(botUsedMemory)} of ${formatMemory(totalMemory)}\n`;
-  if (show.showProgressBar) menu += `┃✦ *RAM:* ${progressBar(systemUsedMemory, totalMemory)}\n`;
-  if (show.showPluginCount) menu += `┃✦ *Commands:* ${totalCount}\n`;
-  menu += `┗❐\n${readmore}\n`;
+  let menu = `╭━━━『 🐻 *TEDDY-XMD-ULTRA* 』━━━╮\n`;
+  menu += `│  👋 Welcome, *${pushname}*\n`;
+  menu += `│  🤖 Version: *v${db.VERSION}*\n`;
+  menu += `│  👑 Owner: *${ownerName}*  •  Developer: *Teddy*\n`;
+  menu += `│  ⚙️ Mode: *${currentMode}*  •  Prefix: *${prefix}*\n`;
+  menu += `│  🖥️ ${hostName}  •  ⚡ ${ping} ms\n`;
+  if (show.showUptime) menu += `│  ⏱️ Uptime: ${uptimeFormatted}\n`;
+  if (show.showMemory) menu += `│  🧠 RAM: ${formatMemory(botUsedMemory)} / ${formatMemory(totalMemory)}\n`;
+  if (show.showPluginCount) menu += `│  🧩 Commands: ${totalCount}\n`;
+  menu += `│  ${greeting}, ${senderTag} ${moodEmoji}\n`;
+  menu += `│  🕒 ${currentDateTime}\n`;
+  menu += `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n`;
+  menu += `⚡ *SMARTER • FASTER • MORE POWERFUL*\n`;
+  menu += `👑 *Powered by Teddy Tech*\n\n${readmore}\n`;
 
   const allCategoryKeys = Object.keys(categories).filter(k => categories[k]?.length > 0);
-  const ordered = [
-    ...CATEGORY_ORDER.filter(k => allCategoryKeys.includes(k)),
-    ...allCategoryKeys.filter(k => !CATEGORY_ORDER.includes(k)).sort(),
-  ];
-
+  const ordered = [...CATEGORY_ORDER.filter(k => allCategoryKeys.includes(k)), ...allCategoryKeys.filter(k => !CATEGORY_ORDER.includes(k)).sort()];
   let sectionIndex = 0;
   for (const key of ordered) {
     const cmds = categories[key];
-    if (!cmds || cmds.length === 0) continue;
-    const label = (CATEGORY_LABELS[key] || `${key.toUpperCase()}-CMD`);
-    menu += `┏━━❐✧ *${label}* ✧❐\n`;
-    for (const cmd of cmds) {
-      menu += `┃✦ ${cmd.name}\n`;
-    }
-    menu += `┗━━━━━━━━━━━━━\n`;
+    if (!cmds?.length) continue;
+    const label = key.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+    menu += `╭───『 ✦ ${label.toUpperCase()} ✦ 』───╮\n`;
+    for (const cmd of cmds) menu += `│  ▸ ${prefix}${cmd.name}\n`;
+    menu += `╰────────────────────────╯\n\n`;
     sectionIndex++;
-    if (sectionIndex % 3 === 0) {
-      menu += `${readmore}\n`;
-    } else {
-      menu += `\n`;
-    }
+    if (sectionIndex % 3 === 0) menu += `${readmore}\n`;
   }
-
   return menu;
 }
 
-function getThumbnail() {
-  // 1) Custom image stored in SQLite via .setmenuimage (source of truth)
+let defaultThumbnailCache = null;
+async function getThumbnail() {
+  // A user-selected image always takes priority over the branded default.
   try {
-    const db = require('../../database');
     const menuImage = db.getMenuImageSettings ? db.getMenuImageSettings() : null;
     if (menuImage && menuImage.custom && menuImage.imageData) {
       let b64 = String(menuImage.imageData).trim();
       if (b64.startsWith('data:')) b64 = b64.slice(b64.indexOf(',') + 1);
       const buf = Buffer.from(b64, 'base64');
-      if (buf && buf.length) return buf;
+      if (buf.length) return buf;
     }
-  } catch (_) { /* fall through to defaults */ }
+  } catch (_) {}
 
-  // 2) Legacy file-based custom image
   const customPath = path.join(__dirname, '../../data/custom_menu.jpg');
   if (fs.existsSync(customPath)) {
-    try { return fs.readFileSync(customPath); } catch {}
+    try { return fs.readFileSync(customPath); } catch (_) {}
   }
 
-  // 3) Bundled default images
-  const defaults = [
-    path.join(__dirname, '../../assets/menu1.jpg'),
-    path.join(__dirname, '../../utils/bot_image.jpg'),
-    path.join(__dirname, '../../utils/menu2.jpg'),
-    path.join(__dirname, '../../utils/menu3.jpg'),
-    path.join(__dirname, '../../utils/menu4.jpg'),
-    path.join(__dirname, '../../utils/menu5.jpg'),
-  ];
-  const available = defaults.filter(p => { try { return fs.existsSync(p); } catch { return false; } });
-  if (!available.length) return null;
-  const picked = available[Math.floor(Math.random() * available.length)];
-  try { return fs.readFileSync(picked); } catch { return null; }
+  // One consistent default image for menu and repository previews.
+  if (defaultThumbnailCache) return defaultThumbnailCache;
+  try {
+    const response = await axios.get('https://u.pone.rs/dqsdgrua.jpeg', {
+      responseType: 'arraybuffer', timeout: 20000,
+      headers: { 'User-Agent': 'TEDDY-XMD-ULTRA' },
+    });
+    const image = Buffer.from(response.data);
+    if (image.length) defaultThumbnailCache = image;
+  } catch (error) {
+    console.error('[Menu] Default Teddy image download failed:', error.message);
+  }
+  return defaultThumbnailCache;
 }
 
 module.exports = {
@@ -240,12 +204,11 @@ module.exports = {
       });
 
       const menustyle = getMenuStyle();
-      const fakeQuoted = createFakeContact(msg);
 
       // ── Loading message ─────────────────────────────────────────────────
       const loadingMsg = await sock.sendMessage(extra.from, {
         text: applyFont('⏳ Loading....')
-      }, { quoted: fakeQuoted });
+      }, { quoted: msg });
 
       const markDone = () => sock.sendMessage(extra.from, {
         text: applyFont(`_${db.getBotSetting('botName')}..._`),
@@ -257,81 +220,100 @@ module.exports = {
         : Date.now();
       const speedMs = Date.now() - msgTimestamp;
 
-      const menulist = buildMenuText(categories, extra, uniqueCount, speedMs);
-      const tylorkids = getThumbnail();
-      const botname = db.getBotSetting('botName') || 'TEDDY-XMD-ULTRA';
+      const menulist = buildMenuText(categories, extra, uniqueCount, speedMs, msg);
+      const tylorkids = await getThumbnail();
+      const botname = 'TEDDY-XMD-ULTRA';
       const ownername = (Array.isArray(db.getOwnerNames()) ? db.getOwnerNames()[0] : db.getOwnerNames()) || 'Bot Owner';
-      const plink = db.SOCIAL?.github || 'https://github.com';
+      const social = db.getSocialLinks ? db.getSocialLinks() : db.SOCIAL;
+      const plink = social?.github || 'https://github.com';
       const chatId = extra.from;
-      const fullMenu = applyFont(menulist + `\n> ${db.getBotSetting('botName')}`);
-      const supreme = `Powered by ${ownername}`;
+      const socialFooter = `\n\n🔗 *GitHub:* ${plink}\n📸 *Instagram:* ${social?.instagram || 'https://instagram.com'}`;
+      const fullMenu = applyFont(menulist + socialFooter + `\n> ${db.getBotSetting('botName')}`);
+      // Styles 2 & 3: menu body only, the "Powered by" footer is the sole footer
+      const plainMenu = applyFont(menulist);
+      const teddyFooter = 'Powered by Teddy';
 
       if (menustyle === '1') {
+        // ── Document carrying the menu, logo as the document thumbnail ──
+        // The ad-reply card is gone here for the same reason as style 3: it is
+        // WhatsApp's advertising construct, and document + externalAdReply is
+        // accepted by the server and then never rendered for the recipient.
+        // A real `jpegThumbnail` on the document gives the same logo preview.
+        // `fileLength` is gone too: it declared ~9.9 MB for a PNG of a few KB,
+        // which is why the download broke for anyone who tapped it.
         await sock.sendMessage(chatId, {
           document: { url: "https://i.ibb.co/2W0H9Jq/avatar-contact.png" },
           caption: fullMenu,
           mimetype: "application/zip",
           fileName: `${botname}.zip`,
-          fileLength: "9999999",
-          contextInfo: {
-            mentionedJid: [extra.sender],
-            externalAdReply: {
-              showAdAttribution: false,
-              title: botname,
-              body: ownername,
-              thumbnail: tylorkids,
-              sourceUrl: plink,
-              mediaType: 1,
-              renderLargerThumbnail: true,
-            },
-          },
-        }, { quoted: fakeQuoted });
+          ...(Buffer.isBuffer(tylorkids) ? { jpegThumbnail: tylorkids } : {}),
+          contextInfo: { mentionedJid: [extra.sender] },
+        }, { quoted: msg });
         await markDone();
 
       } else if (menustyle === '2') {
-        // ── Text only, no buttons ──────────────────────────────────────
-        await sock.sendMessage(chatId, {
-          text: fullMenu,
-          footer: supreme,
-          mentions: [extra.sender],
-        }, { quoted: fakeQuoted });
+        // ── Text only + cta_url (Open Repo) button, "Powered by" footer only ──
+        const repoUrl = social?.github || 'https://github.com';
+        try {
+          await sendButtons(sock, chatId, {
+            text: plainMenu,
+            footer: teddyFooter,
+            mentions: [extra.sender],
+            buttons: [
+              {
+                name: 'cta_url',
+                buttonParamsJson: JSON.stringify({
+                  display_text: '🐻 TEDDY SOURCE CODE',
+                  url: repoUrl,
+                }),
+              },
+            ],
+          }, { quoted: msg });
+        } catch {
+          // Fallback: plain text if buttons fail
+          await sock.sendMessage(chatId, {
+            text: plainMenu,
+            footer: teddyFooter,
+            mentions: [extra.sender],
+          }, { quoted: msg });
+        }
         await markDone();
 
       } else if (menustyle === '3') {
-        // ── Text + contextInfo + cta_url (Open Repo) + ping button ─────
+        // ── Text + image header + cta_url (Open Repo) + ping button, "Powered by" footer only ──
         const prefix  = db.getBotSetting('prefix') || '.';
-        const repoUrl = db.SOCIAL?.github || 'https://github.com';
+        const repoUrl = social?.github || 'https://github.com';
 
+        // The ad-reply card is deliberately absent from this payload: WhatsApp
+        // classifies an externalAdReply as an advertisement, and once the message
+        // is interactive too it is rendered as the "secure service from Meta"
+        // notice instead of the menu. Confirmed by A/B test — with the card the
+        // menu never arrived outside the owner DM, without it it lands everywhere.
+        // Do not "restore" it here. A plain link in the text gives the same
+        // preview effect without the business classification.
         await sendButtons(sock, chatId, {
           image: tylorkids ? { buffer: tylorkids, mimetype: 'image/jpeg' } : undefined,
-          text: fullMenu,
-          footer: supreme,
+          text: plainMenu,
+          footer: teddyFooter,
           mentions: [extra.sender],
-          contextInfo: {
-            externalAdReply: {
-              showAdAttribution: false,
-              title: botname,
-              body: ownername,
-              thumbnail: tylorkids,
-              sourceUrl: repoUrl,
-              mediaType: 1,
-              renderLargerThumbnail: true,
-            },
-          },
           buttons: [
             {
               name: 'cta_url',
               buttonParamsJson: JSON.stringify({
-                display_text: '🔗 𝙾𝙿𝙴𝙽 𝚁𝙴𝙿𝙾',
+                display_text: '🐻 TEDDY SOURCE CODE',
                 url: repoUrl,
               }),
             },
             {
               id:   `${prefix}ping`,
-              text: '📍 𝙿𝙸𝙽𝙶',
+              text: '⚡ SYSTEM PING',
+            },
+            {
+              id:   `${prefix}menu`,
+              text: '⌘ COMMAND PANEL',
             },
           ],
-        }, { quoted: fakeQuoted });
+        }, { quoted: msg });
         await markDone();
 
       } else if (menustyle === '4') {
@@ -339,52 +321,74 @@ module.exports = {
           image: tylorkids || { url: "https://i.ibb.co/2W0H9Jq/avatar-contact.png" },
           caption: fullMenu,
           mentions: [extra.sender],
-        }, { quoted: fakeQuoted });
+        }, { quoted: msg });
         await markDone();
 
       } else if (menustyle === '5') {
         try {
-          let massage = generateWAMessageFromContent(chatId, {
+          // relayMessage ignores `quoted`, and generateWAMessageFromContent does
+          // not reliably inject it through the viewOnceMessage wrapper, so the
+          // quote is built explicitly inside interactiveMessage.contextInfo.
+          const quotedContext = {
+            stanzaId: msg.key.id,
+            participant: msg.key.participant || msg.key.remoteJid,
+            remoteJid: msg.key.remoteJid,
+            quotedMessage: msg.message,
+            mentionedJid: [extra.sender],
+          };
+
+          const massage = generateWAMessageFromContent(chatId, {
             viewOnceMessage: {
               message: {
                 interactiveMessage: {
                   body: { text: null },
                   footer: { text: fullMenu },
                   nativeFlowMessage: { buttons: [{ text: null }] },
+                  contextInfo: quotedContext,
                 },
               },
             },
-          }, { quoted: fakeQuoted, userJid: sock.user?.id });
+          }, { quoted: msg, userJid: sock.user?.id });
+
           await sock.relayMessage(chatId, massage.message, { messageId: massage.key.id });
           await markDone();
         } catch {
-          await sock.sendMessage(chatId, { text: fullMenu, mentions: [extra.sender] }, { quoted: fakeQuoted });
+          await sock.sendMessage(chatId, { text: fullMenu, mentions: [extra.sender] }, { quoted: msg });
           await markDone();
         }
 
       } else if (menustyle === '6') {
+        // ── "Payment request" framing, sent as a native-flow interactive ──
+        // requestPaymentMessage is a business-account construct: a personal
+        // number gets "Payment message · Amount unavailable", and the note that
+        // carries the menu is dropped for the recipient — the menu never lands.
+        // The header keeps the payment look while going through the path that
+        // actually renders everywhere (the same one style 3 now uses).
+        const prefix6  = db.getBotSetting('prefix') || '.';
+        const repoUrl6 = social?.github || 'https://github.com';
         try {
-          const message = generateWAMessageFromContent(chatId, {
-            requestPaymentMessage: {
-              currencyCodeIso4217: 'USD',
-              requestFrom: '0@s.whatsapp.net',
-              amount1000: '1',
-              noteMessage: {
-                extendedTextMessage: {
-                  text: fullMenu,
-                  contextInfo: {
-                    mentionedJid: [extra.sender],
-                    externalAdReply: { showAdAttribution: false },
-                  },
-                },
+          await sendButtons(sock, chatId, {
+            title: '💳 𝗣𝗔𝗬𝗠𝗘𝗡𝗧 𝗥𝗘𝗤𝗨𝗘𝗦𝗧',
+            text: fullMenu,
+            footer: teddyFooter,
+            mentions: [extra.sender],
+            buttons: [
+              {
+                name: 'cta_url',
+                buttonParamsJson: JSON.stringify({
+                  display_text: '🐻 TEDDY SOURCE CODE',
+                  url: repoUrl6,
+                }),
               },
-            },
-          }, { quoted: fakeQuoted, userJid: sock.user?.id });
-
-          await sock.relayMessage(chatId, message.message, { messageId: message.key.id });
+              {
+                id:   `${prefix6}ping`,
+                text: '⚡ SYSTEM PING',
+              },
+            ],
+          }, { quoted: msg });
           await markDone();
         } catch {
-          await sock.sendMessage(chatId, { text: fullMenu, mentions: [extra.sender] }, { quoted: fakeQuoted });
+          await sock.sendMessage(chatId, { text: fullMenu, mentions: [extra.sender] }, { quoted: msg });
           await markDone();
         }
 
@@ -392,7 +396,7 @@ module.exports = {
         await sock.sendMessage(chatId, {
           text: fullMenu,
           mentions: [extra.sender],
-        }, { quoted: fakeQuoted });
+        }, { quoted: msg });
         await markDone();
       }
 

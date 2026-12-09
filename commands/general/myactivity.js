@@ -1,6 +1,6 @@
 // commands/general/myactivity.js
 
-const { getStats } = require('../../utils/groupstats');
+const { getStats } = require('../../utils/runtime/groupstats');
 
 module.exports = {
     name: 'myactivity',

@@ -1,5 +1,5 @@
 /**
- * TEDDY-XMD-ULTRA Ultra — Web Chat persistence (utils/webChatStore.js)
+ * TEDDY-XMD-ULTRA — Web Chat persistence (utils/webChatStore.js)
  *
  * Four jobs:
  *   1. Message search index — every message is written to a small SQLite
@@ -83,6 +83,26 @@ function createWebChatStore({ dbPath, phonebookPath }) {
     `);
     // Reaction rows written by earlier builds show up as "❤️ Reaction" bubbles. Remove them.
     db.prepare('DELETE FROM webchat_messages WHERE text = ?').run('❤️ Reaction');
+    // A status that also landed under the poster's own chat made that person show up in
+    // the chat list with their status as the last message. Statuses live under
+    // status@broadcast only, so drop the duplicate rows (same message id, other chat).
+    let statusLeaks = 0;
+    try {
+        const r = db.prepare(
+            `DELETE FROM webchat_messages
+              WHERE chat_jid <> 'status@broadcast'
+                AND msg_id IN (SELECT msg_id FROM webchat_messages WHERE chat_jid = 'status@broadcast')`
+        ).run();
+        statusLeaks = r.changes || 0;
+        if (statusLeaks) {
+            db.prepare(
+                `DELETE FROM webchat_meta
+                  WHERE chat_jid <> 'status@broadcast'
+                    AND NOT EXISTS (SELECT 1 FROM webchat_messages m
+                                     WHERE m.chat_jid = webchat_meta.chat_jid AND m.msg_id = webchat_meta.msg_id)`
+            ).run();
+        }
+    } catch (_) {}
     // Forward-only migrations for databases created by earlier phases.
     for (const sql of [
         'ALTER TABLE webchat_meta ADD COLUMN quoted TEXT',
@@ -172,7 +192,9 @@ function createWebChatStore({ dbPath, phonebookPath }) {
     function logMessage(msg) {
         try {
             if (!msg?.key?.id || !msg?.key?.remoteJid) return;
-            const jid = msg.key.remoteJid;
+            // Statuses and other broadcasts are not chats: they always belong to
+            // status@broadcast, with the poster kept in `sender`.
+            const jid = String(msg.key.remoteJid).endsWith('@broadcast') ? 'status@broadcast' : msg.key.remoteJid;
             // Reactions are not messages. They update the reacted-to message's meta
             // (webchat_meta.reactions), so they must never become rows of their own.
             if (unwrapMessage(msg.message || {}).reactionMessage) return;
@@ -190,7 +212,7 @@ function createWebChatStore({ dbPath, phonebookPath }) {
             // Keep the full body of media messages so /api/media still works after the
             // in-memory recent store has dropped them (restart, eviction, or a missed echo).
             const inner = unwrapMessage(msg.message || {});
-            if (['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].some((k) => inner[k])) {
+            if (['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage', 'stickerMessage', 'lottieStickerMessage'].some((k) => inner[k])) {
                 saveRaw(jid, String(msg.key.id), msgTs(msg) || Date.now(), msg);
             }
             // Phonebook: remember the WhatsApp profile name of everyone who DMs us.

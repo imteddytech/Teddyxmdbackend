@@ -1,9 +1,8 @@
-/**
- * IMG Command — powered by api.cod3uchiha.com/downloaders/img
- */
+/** IMG command — powered by Keith APIs image search. */
 
 const axios = require('axios');
 
+const BASE = 'https://apis.keithsite.lol';
 const MAX_LIMIT = 10;
 const DEFAULT_LIMIT = 5;
 const SEND_DELAY = 1500;
@@ -12,7 +11,11 @@ const DOWNLOAD_TIMEOUT = 30000;
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 async function react(sock, from, key, emoji) {
-    await sock.sendMessage(from, { react: { text: emoji, key } });
+    try {
+        await sock.sendMessage(from, { react: { text: emoji, key } });
+    } catch (_) {
+        // Reactions are cosmetic and must not abort an image search.
+    }
 }
 
 function sleep(ms) {
@@ -20,12 +23,23 @@ function sleep(ms) {
 }
 
 async function searchImages(query, limit) {
-    const url = `https://api.cod3uchiha.com/downloaders/img?text=${encodeURIComponent(query)}&_limit=${limit}`;
-    const { data } = await axios.get(url, { timeout: 30000 });
-    if (!data?.status || !data?.result?.images?.length) {
-        throw new Error('No images found');
+    const { data } = await axios.get(`${BASE}/search/images`, {
+        params: { query },
+        timeout: 30000,
+    });
+    if (!data || data.status === false) {
+        throw new Error(data?.error || data?.err || data?.message || 'Image search service is unavailable');
     }
-    return data.result;
+    const result = data.result ?? data.data ?? data;
+    const images = Array.isArray(result)
+        ? result
+        : Array.isArray(result?.images)
+            ? result.images
+            : Array.isArray(data.images)
+                ? data.images
+                : [];
+    if (!images.length) throw new Error('No images found');
+    return images.slice(0, limit);
 }
 
 async function downloadImage(imgUrl) {
@@ -33,13 +47,19 @@ async function downloadImage(imgUrl) {
         const response = await axios.get(imgUrl, {
             responseType: 'arraybuffer',
             timeout: DOWNLOAD_TIMEOUT,
+            maxContentLength: 15 * 1024 * 1024,
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Referer': 'https://commons.wikimedia.org/',
                 'Accept': 'image/*'
             }
         });
-        return Buffer.from(response.data);
+        const buffer = Buffer.from(response.data || []);
+        const contentType = String(response.headers?.['content-type'] || '').toLowerCase();
+        if (!buffer.length) throw new Error('The image URL returned an empty response');
+        if (contentType && !contentType.startsWith('image/') && !contentType.includes('octet-stream')) {
+            throw new Error(`The URL did not return an image (${contentType})`);
+        }
+        return buffer;
     } catch (e) {
         console.error('[img] download error:', e.message);
         throw new Error(`Failed to download image: ${e.message}`);
@@ -85,16 +105,15 @@ module.exports = [
 
             await react(sock, from, msg.key, '🖼️');
 
-            let result;
+            let images;
             try {
-                result = await searchImages(query, limit);
+                images = await searchImages(query, limit);
             } catch (e) {
                 console.error('[img]', e.message);
                 await react(sock, from, msg.key, '❌');
                 return extra.reply(`❌ Search failed: ${e.message}`);
             }
 
-            const images = result.images.slice(0, limit);
             let sent = 0;
 
             for (let i = 0; i < images.length; i++) {

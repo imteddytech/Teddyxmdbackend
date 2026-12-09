@@ -71,7 +71,7 @@ module.exports = {
 
       if (args[0] && args[0].toLowerCase() === 'reset') {
         db.clearMenuImageData();
-        return extra.reply('✅ Custom menu image removed. Teddy X will use a bundled default image.');
+        return extra.reply('✅ Custom menu image removed. TEDDY-XMD-ULTRA will use a bundled default image.');
       }
 
       if (args[0] && /^https?:\/\//i.test(args[0])) {
@@ -81,7 +81,7 @@ module.exports = {
           await saveImage(buffer);
           applyMenuStyle3();
           await extra.react('✅');
-          return extra.reply('✅ Menu image saved to SQLite from URL! Menu style auto-set to Style 3.');
+          return extra.reply('✅ Menu image saved! Menu style auto-set to Style 3.');
         } catch (error) {
           return extra.reply(`❌ Failed to download image: ${error.message}`);
         }
@@ -96,7 +96,7 @@ module.exports = {
           await saveImage(buffer);
           applyMenuStyle3();
           await extra.react('✅');
-          return extra.reply('✅ Menu image saved to SQLite from the mentioned user\'s profile picture!');
+          return extra.reply('✅ Menu image saved from the mentioned user\'s profile picture!');
         } catch (_) {
           return extra.reply('❌ Could not get the mentioned user\'s profile picture. They may not have one set.');
         }

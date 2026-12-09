@@ -25,7 +25,7 @@ module.exports = {
         return sock.sendMessage(
           jid,
           {
-            text: `🎬 Logo intro video\n\nUsage: ${prefix}introvideo <text>\nMaximum: 30 characters\nExample: ${prefix}introvideo ${database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA'}`,
+            text: `🎬 Logo intro video\n\nUsage: ${prefix}introvideo <text>\nMaximum: 30 characters\nExample: ${prefix}introvideo ${database.getBotSetting('botName') || 'JUNE-X'}`,
           },
           { quoted: msg },
         );

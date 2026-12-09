@@ -11,8 +11,8 @@ const database = require('../../database');
 const MENU_STYLES = {
   '1': 'Document with thumbnail ad reply',
   '2': 'Simple text reply',
-  '3': 'Text with external ad reply',
-  '4': 'TEDDY-XMD ULTRA branded image menu',
+  '3': 'Teddy Tech Command Panel — branded interactive buttons (default)',
+  '4': 'Image menu with formatted caption',
   '5': 'Interactive native flow message',
   '6': 'Payment request style',
 };

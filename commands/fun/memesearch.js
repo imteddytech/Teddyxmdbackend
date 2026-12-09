@@ -6,8 +6,8 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const { exec } = require('child_process');
-const ffmpegPath = require('../../utils/ffmpegPath');
-const { getTempDir, deleteTempFile } = require('../../utils/tempManager');
+const ffmpegPath = require('../../utils/media/ffmpegPath');
+const { getTempDir, deleteTempFile } = require('../../utils/runtime/tempManager');
 
 const BASE = 'https://api.shizo.top/tools/meme-search';
 

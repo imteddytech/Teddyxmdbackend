@@ -2,7 +2,7 @@
  * Spotify Command — powered by api.nexray.eu.cc
  * Search: GET /search/spotify?q=<query>
  * Download: GET /downloader/spotifyplay?q=<artist - title>
- * No buttons — reply-based track selection
+ * Direct send — no selection step
  */
 
 const axios = require('axios');
@@ -11,14 +11,8 @@ const path = require('path');
 const database = require('../../database');
 
 const RETRY_DELAY = 3000;
-const MAX_RESULTS = 5;
-const SELECTION_TIMEOUT = 60000; // 60 s to pick a track
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-function getResponseSender(msg) {
-    return msg.key?.participant || msg.key?.remoteJid;
-}
 
 async function withRetry(fn, retries = 3, delayMs = RETRY_DELAY) {
     let lastErr;
@@ -40,7 +34,7 @@ async function withRetry(fn, retries = 3, delayMs = RETRY_DELAY) {
 }
 
 /**
- * Search Spotify — returns top MAX_RESULTS tracks
+ * Search Spotify — returns the top track
  */
 async function searchSpotify(query) {
     return withRetry(async () => {
@@ -51,13 +45,13 @@ async function searchSpotify(query) {
         if (!res.data?.status || !Array.isArray(res.data?.result) || !res.data.result.length) {
             throw new Error('No results found');
         }
-        return res.data.result.slice(0, MAX_RESULTS);
+        return res.data.result[0];
     });
 }
 
 /**
- * Download by "Artist - Title" query
- * Always resolves to: { downloadUrl, title, artist, album, duration, thumbnail }
+ * Download by query
+ * Resolves to: { downloadUrl, title, artist, album, duration, thumbnail }
  */
 async function downloadSpotify(exactQuery) {
     return withRetry(async () => {
@@ -80,6 +74,25 @@ async function downloadSpotify(exactQuery) {
     });
 }
 
+// Try "Artist - Title", then title only, then the raw user query
+async function resolveDownload(track, rawQuery) {
+    const attempts = [
+        `${track.artist} - ${track.title}`,
+        `${track.title}`,
+        rawQuery,
+    ];
+    let lastErr;
+    for (const q of attempts) {
+        try {
+            return await downloadSpotify(q);
+        } catch (e) {
+            lastErr = e;
+            console.error(`[spotify] download attempt failed for "${q}":`, e.message);
+        }
+    }
+    throw lastErr;
+}
+
 // ── Module ────────────────────────────────────────────────────────────────────
 
 module.exports = {
@@ -90,144 +103,90 @@ module.exports = {
     usage: '.spotify <song name>',
 
     async execute(sock, msg, args, extra) {
-        if (!args.length) {
-            return extra.reply(
-                `🎵 *Spotify Downloader*\n\n` +
-                `*Usage:*\n` +
-                `• \`.spotify faded\` — search + download\n` +
-                `• Reply to a message with \`.spotify\` — use replied text as query`
-            );
-        }
-
-        let query = args.join(' ').trim();
+        let query = (args || []).join(' ').trim();
 
         if (!query) {
             const quoted = extra?.quoted;
-            query = quoted?.conversation || quoted?.extendedTextMessage?.text || '';
+            query = (quoted?.conversation || quoted?.extendedTextMessage?.text || '').trim();
         }
-        if (!query) return extra.reply('🎵 Provide a song name.\nExample: `.spotify Faded`');
+
+        if (!query) {
+            return extra.reply(
+                `🎵 *Spotify Downloader*\n\n` +
+                `*Usage:*\n` +
+                `• \`.spotify faded\` — search + send\n` +
+                `• Reply to a message with \`.spotify\` — use replied text as query`
+            );
+        }
         if (query.length > 100) return extra.reply('📝 Song name too long! Max 100 chars.');
 
-        const from           = extra.from;
-        const originalSender = msg.key.participant || msg.key.remoteJid;
+        const from = extra.from;
+        let filePath;
 
-        await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } });
-
-        // ── Step 1: Search ────────────────────────────────────────────────────
-        let tracks;
         try {
-            tracks = await searchSpotify(query);
-        } catch (e) {
-            console.error('[spotify] search error:', e.message);
-            return extra.reply(`❌ Search failed: ${e.message}`);
-        }
+            await sock.sendMessage(from, { react: { text: '🔍', key: msg.key } }).catch(() => {});
 
-        // ── Step 2: Display numbered results ──────────────────────────────────
-        const resultText = tracks.map((t, i) =>
-            `*${i + 1}.* ${t.title}\n` +
-            `    👤 ${t.artist}  •  ⏱ ${t.duration}  •  💿 ${t.album}`
-        ).join('\n\n');
+            // ── Step 1: Search (top result) ───────────────────────────────────
+            const track = await searchSpotify(query);
 
-        await extra.reply(
-            `🎵 *Spotify Search Results*\n` +
-            `*Query:* _${query}_\n\n` +
-            `${resultText}\n\n` +
-            `_Reply with a number (1–${tracks.length}) to download_`
-        );
+            await sock.sendMessage(from, { react: { text: '⬇️', key: msg.key } }).catch(() => {});
 
-        await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
+            // ── Step 2: Get download link ─────────────────────────────────────
+            const apiData = await resolveDownload(track, query);
 
-        // ── Step 3: Listen for number reply ───────────────────────────────────
-        const handleSelection = async (event) => {
-            const messageData = event.messages[0];
-            if (!messageData?.message) return;
+            // ── Step 3: Download file ─────────────────────────────────────────
+            const tempDir = path.join(__dirname, 'temp');
+            if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+            filePath = path.join(tempDir, `sp_${Date.now()}.mp3`);
 
-            // Must come from same chat and same sender
-            if (messageData.key?.remoteJid !== from) return;
-            const responseSender = getResponseSender(messageData);
-            if (from.endsWith('@g.us') && responseSender !== originalSender) return;
-
-            // Extract plain text — ignore commands and non-numeric replies
-            const text = (
-                messageData.message?.conversation ||
-                messageData.message?.extendedTextMessage?.text || ''
-            ).trim();
-
-            if (!/^[1-5]$/.test(text)) return; // only 1–5
-
-            const choice = parseInt(text) - 1;
-            const track  = tracks[choice];
-            if (!track) return;
-
-            sock.ev.off('messages.upsert', handleSelection);
-            clearTimeout(selectionTimer);
-
-            await sock.sendMessage(from, { react: { text: '⬇️', key: msg.key } });
-
-            // ── Step 4: Download & send ───────────────────────────────────────
-            try {
-                const exactQuery = `${track.artist} - ${track.title}`;
-                const apiData    = await downloadSpotify(exactQuery);
-
-                const tempDir  = path.join(__dirname, 'temp');
-                if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir);
-                const filePath = path.join(tempDir, `sp_${Date.now()}.mp3`);
-
-                const audioStream = await axios({
-                    method:       'get',
-                    url:          apiData.downloadUrl,
-                    responseType: 'stream',
-                    timeout:      600000,
-                });
-
-                const writer = fs.createWriteStream(filePath);
-                audioStream.data.pipe(writer);
-                await new Promise((resolve, reject) => {
-                    writer.on('finish', resolve);
-                    writer.on('error', reject);
-                });
-
-                if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
-                    throw new Error('Download failed — file is empty');
-                }
-
-                const rawTitle   = apiData.title || track.title || '';
-                const cleanTitle = rawTitle.replace(/[^\w\s.-]/gi, '').substring(0, 100);
-
-                // Send as audio message
-                await sock.sendMessage(from, {
-                    audio:    { url: filePath },
-                    mimetype: 'audio/mpeg',
-                }, { quoted: messageData });
-
-                // Send as document so it's downloadable
-                await sock.sendMessage(from, {
-                    document: { url: filePath },
-                    mimetype: 'audio/mpeg',
-                    fileName: `${cleanTitle}.mp3`,
-                    caption:  `> ${database.getBotSetting('botName')}`,
-                }, { quoted: messageData });
-
-                if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-                await sock.sendMessage(from, { react: { text: '✅', key: msg.key } });
-
-            } catch (error) {
-                console.error('[spotify] download error:', error.message);
-                await sock.sendMessage(from, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(from, {
-                    text: `🚫 Error: ${error.message}\n\n_Try again later._`,
-                }, { quoted: messageData });
-            }
-        };
-
-        sock.ev.on('messages.upsert', handleSelection);
-
-        // Auto-remove listener after timeout
-        const selectionTimer = setTimeout(() => {
-            sock.ev.off('messages.upsert', handleSelection);
-            sock.sendMessage(from, {
-                text: `⏳ Selection timed out. Run \`.spotify ${query}\` again.`,
+            const audioStream = await axios({
+                method:       'get',
+                url:          apiData.downloadUrl,
+                responseType: 'stream',
+                timeout:      600000,
             });
-        }, SELECTION_TIMEOUT);
+
+            const writer = fs.createWriteStream(filePath);
+            audioStream.data.pipe(writer);
+            await new Promise((resolve, reject) => {
+                writer.on('finish', resolve);
+                writer.on('error', reject);
+                audioStream.data.on('error', reject);
+            });
+
+            if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
+                throw new Error('Download failed — file is empty');
+            }
+
+            const audioBuffer = fs.readFileSync(filePath);
+            const rawTitle    = apiData.title || track.title || 'spotify';
+            const cleanTitle  = rawTitle.replace(/[^\w\s.-]/gi, '').trim().substring(0, 100) || 'spotify';
+
+            // ── Step 4: Send ──────────────────────────────────────────────────
+            await sock.sendMessage(from, {
+                audio:    audioBuffer,
+                mimetype: 'audio/mpeg',
+            }, { quoted: msg });
+
+            await sock.sendMessage(from, {
+                document: audioBuffer,
+                mimetype: 'audio/mpeg',
+                fileName: `${cleanTitle}.mp3`,
+                caption:  `> ${database.getBotSetting('botName')}`,
+            }, { quoted: msg });
+
+            await sock.sendMessage(from, { react: { text: '✅', key: msg.key } }).catch(() => {});
+
+        } catch (error) {
+            console.error('[spotify] error:', error);
+            await sock.sendMessage(from, { react: { text: '❌', key: msg.key } }).catch(() => {});
+            await sock.sendMessage(from, {
+                text: `🚫 Error: ${error.message}\n\n_Try again later._`,
+            }, { quoted: msg }).catch(() => {});
+        } finally {
+            if (filePath && fs.existsSync(filePath)) {
+                try { fs.unlinkSync(filePath); } catch (_) {}
+            }
+        }
     },
 };

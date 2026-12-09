@@ -9,7 +9,7 @@ function getVideoFile(video) {
 
 module.exports = {
   name: 'videogen',
-  // `video` is already used by an existing TEDDY-XMD-ULTRA command; keep that trigger intact.
+  // `video` is already used by an existing June-X command; keep that trigger intact.
   aliases: ['vgen'],
   category: 'aivideo',
   description: 'Fetch a short video from a keyword',
@@ -35,7 +35,7 @@ module.exports = {
     if (!apiKey) {
       return sock.sendMessage(
         jid,
-        { text: '❌ Video search is not configured. Add `PEXELS_API_KEY` to the TEDDY-XMD-ULTRA environment before using this command.' },
+        { text: '❌ Video search is not configured. Add `PEXELS_API_KEY` to the June-X environment before using this command.' },
         { quoted: msg },
       );
     }
@@ -58,7 +58,7 @@ module.exports = {
         jid,
         {
           video: { url: videoUrl },
-          caption: `🎬 Video result for: "${query}"\n${database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA-Ultra'} Video`,
+          caption: `🎬 Video result for: "${query}"\n${database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA'} Video`,
         },
         { quoted: msg },
       );

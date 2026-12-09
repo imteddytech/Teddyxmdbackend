@@ -31,7 +31,7 @@ module.exports = {
             const sender = msg.key.participant || msg.key.remoteJid;
 
             // Use system temp directory
-            const tempDir = path.join(os.tmpdir(), "teddy-xmd-ultra-temp");
+            const tempDir = path.join(os.tmpdir(), "june-x-temp");
             if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
 
             // Extract quoted message from any possible message type

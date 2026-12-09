@@ -1,5 +1,5 @@
-/* by supreme */
-const { applyFont } = require('../../utils/fontConverter');
+/* by Teddy */
+const { applyFont } = require('../../utils/text/fontConverter');
 const database = require('../../database');
 
 module.exports = {
@@ -12,7 +12,7 @@ module.exports = {
     async execute(sock, msg, args, extra) {
         try {
             const chatId = extra.from;
-            const botName = database.getBotSetting('botName') || 'Teddy-Ultra';
+            const botName = database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA';
 
             const start = performance.now();
             const sentMsg = await sock.sendMessage(chatId, {

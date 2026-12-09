@@ -5,7 +5,7 @@
 
 const axios = require('axios');
 const FormData = require('form-data');
-const { sendButtons } = require('gifted-btns');
+const { sendButtons } = require('../../utils/teddyButtons');
 
 // Baileys helper
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');

@@ -4,7 +4,7 @@ const crypto = require("crypto");
 const JavaScriptObfuscator = require("javascript-obfuscator");
 
 const SOURCE = __dirname;
-const OUTPUT = path.join(__dirname, "Teddy on");
+const OUTPUT = path.join(__dirname, "June x on");
 const OUTPUT_RESOLVED = path.resolve(OUTPUT);
 const CACHE_FILE = path.join(__dirname, ".obfuscate-cache.json");
 
@@ -19,7 +19,7 @@ const EXCLUDE_NAMES = new Set([
   ".git",
   ".github",
   "node_modules",
-  "Teddy on",
+  "June x on",
   "obfuscator.js",
   "package-lock.json",
   ".gitignore",

@@ -75,7 +75,7 @@ module.exports = {
         return sock.sendMessage(
           jid,
           {
-            text: `🐯 Digital tiger logo video\n\nUsage: ${prefix}tigervideo <text>\nMaximum: 30 characters\nExamples:\n${prefix}tigervideo ${database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA'}\n${prefix}tigervideo TIGER KING`,
+            text: `🐯 Digital tiger logo video\n\nUsage: ${prefix}tigervideo <text>\nMaximum: 30 characters\nExamples:\n${prefix}tigervideo ${database.getBotSetting('botName') || 'JUNE-X'}\n${prefix}tigervideo TIGER KING`,
           },
           { quoted: msg },
         );

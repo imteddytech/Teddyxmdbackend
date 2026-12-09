@@ -1,8 +1,8 @@
 /**
- * TEDDY-XMD-ULTRA Ultra Chatbot — fresh build.
+ * TEDDY-XMD-ULTRA Chatbot — fresh build.
  * architecture (public-facing AI assistant for
- * groups + DMs) and adapted to the Teddy X Ultra runtime (CommonJS, Baileys,
- * SQLite-backed database, Teddy X api.js / helpers.js).
+ * groups + DMs) and adapted to the June X Ultra runtime (CommonJS, Baileys,
+ * SQLite-backed database, June X api.js / helpers.js).
  *
  * Features carried over from W.O.L.F:
  *   • Multi-turn conversation memory (last 20 messages, 24h expiry)
@@ -12,7 +12,7 @@
  *     and wait for the follow-up (2-minute timeout)
  *   • Automatic fallback through the registered AI models in priority order
  *   • Full identity scrubbing (GPT / Claude / Gemini → bot name) so the bot
- *     always identifies as TEDDY-XMD-ULTRA (no leaked model/company names)
+ *     always identifies as JuneX (no leaked model/company names)
  *   • Multimodal image analysis (NVIDIA Nemotron VL) + image generation
  *     (NVIDIA FLUX with a free Pollinations fallback)
  *   • Per-group user filters (allow-only / block-user), group & DM whitelists,
@@ -20,34 +20,37 @@
  *
  * Config:  data/chatbot/chatbot_config_<botId>.json
  * History: data/chatbot/conversations/<botId>/<userId>.json
- * Profiles: persisted in the Teddy X SQLite database (chat_profiles table).
+ * Profiles: persisted in the June X SQLite database (chat_profiles table).
  */
 
 'use strict';
-const { getOpenRouterApiKey } = require('../../utils/teddyDb/orap.js');
+const { getOpenRouterApiKey } = require('../../utils/ai/orap.js');
+const AIProviders = require('../../utils/ai/aiProviders');
+// { askgpt5: {...}, aiapk: {...}, ... } — the model keys users can pick
+const AI_CHAT_PROVIDERS = AIProviders.CHAT_PROVIDERS;
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 const { normalizeMessageContent, jidNormalizedUser, downloadMediaMessage } = require('@whiskeysockets/baileys');
 
 const database = require('../../database');
-const APIs = require('../../utils/api');
+const APIs = require('../../utils/ai/api');
 const {
   AI_MODELS,
   MODEL_PRIORITY,
-} = require('../../utils/helpers');
+} = require('../../utils/text/helpers');
 const { loadProfile, saveProfile, learnFromMessage, buildProfileContext, getPersonalizedGreeting } = require('../../database');
 const getjid = require('../owner/getjid');
 const resolveJid = getjid.resolveJid || getjid;
 
-// ── Bot identity (Teddy X Ultra) ──────────────────────────────
-const EMOTE = '🤖';
+// ── Bot identity (June X Ultra) ──────────────────────────────
+const EMOTE = '';
 function defaultBotName() {
   return database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA';
 }
 function defaultTechName() {
   const owner = (Array.isArray(database.getOwnerNames()) && database.getOwnerNames()[0]) || '';
-  return owner || 'TEDDY X TECH';
+  return owner || 'TEDDY TECH';
 }
 
 // ── Data directory paths ──────────────────────────────────────────────────
@@ -156,7 +159,7 @@ function loadConfig() {
   ensureDataDirs();
   const defaults = {
     mode: 'off',
-    preferredModel: 'nvidia-chat',
+    preferredModel: 'askgpt5',
     chatbotName: defaultBotName(),
     techName: defaultTechName(),
     excludedGroups: [],
@@ -172,7 +175,7 @@ function loadConfig() {
       const merged = { ...defaults, ...loaded, stats: { ...defaults.stats, ...(loaded.stats || {}) } };
       // The legacy default 'gpt' model points to dead endpoints; upgrade it to
       // the working NVIDIA provider so existing configs keep answering.
-      if (merged.preferredModel === 'gpt') merged.preferredModel = 'nvidia-chat';
+      if (merged.preferredModel === 'gpt') merged.preferredModel = 'askgpt5';
       return merged;
     }
   } catch {}
@@ -258,6 +261,19 @@ const NVIDIA_CHAT_MODEL = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning';
 
 async function queryAI(modelKey, prompt, timeout = 35000, rawQuery = null) {
   if (!AI_MODELS[modelKey]) return null;
+
+  // 1) Prexzy providers (utils/aiProviders.js) — free, key-less endpoints that
+  //    were verified live. AskGPT5 leads the chain because it is both the text
+  //    and the vision provider; the rest are fallbacks inside the chain.
+  try {
+    const preferred = AI_CHAT_PROVIDERS[modelKey] ? modelKey : null;
+    const viaPrexzy = await AIProviders.chat(prompt, preferred ? { provider: preferred } : {});
+    if (viaPrexzy && viaPrexzy.text) return viaPrexzy.text;
+  } catch (err) {
+    console.error('[Chatbot/Prexzy/' + modelKey + ']', err.message);
+  }
+
+  // 2) NVIDIA NIM — the long-standing provider, kept as the fallback.
   try {
     const answer = await APIs.nvidiaChat(prompt, { model: NVIDIA_CHAT_MODEL, maxTokens: 700, timeoutMs: 90000 });
     if (answer && answer.trim().length >= 3) {
@@ -306,7 +322,7 @@ async function askOpenRouterVision(prompt, imageBuffer) {
             Authorization: 'Bearer ' + apiKey,
             'Content-Type': 'application/json',
             'HTTP-Referer': process.env.OPENROUTER_SITE_URL || 'https://replit.com',
-            'X-Title': process.env.OPENROUTER_APP_NAME || 'Teddy_Ultra',
+            'X-Title': process.env.OPENROUTER_APP_NAME || 'TEDDY-XMD-ULTRA',
           },
           timeout: 90000,
         }
@@ -336,13 +352,23 @@ const VISION_PROMPT =
   'people, animals, or scenes that are not actually in the image. ' +
   'If the image is mostly text on a plain background, just transcribe it and note that.';
 
-// Analyse an image: try OpenRouter when the key is set, else NVIDIA directly.
+// Analyse an image: try the Prexzy providers, then OpenRouter, then NVIDIA.
 async function queryVision(prompt, imageBuffer) {
   const effectivePrompt = (prompt && prompt.trim() && prompt.length > 3)
     ? prompt.trim()
     : VISION_PROMPT;
 
-  // 1) OpenRouter (image-only), if configured.
+  // 1) Prexzy vision — the raw WhatsApp buffer is handed over as-is: the
+  //    provider layer re-encodes it to fit the upload budget and POSTs the
+  //    base64, so no public host is needed in between.
+  try {
+    const viaPrexzy = await AIProviders.chat(effectivePrompt, { image: imageBuffer });
+    if (viaPrexzy && viaPrexzy.text) return viaPrexzy.text;
+  } catch (err) {
+    console.error('[Chatbot/Vision] Prexzy failed, trying OpenRouter:', err.message);
+  }
+
+  // 2) OpenRouter (image-only), if configured.
   if (process.env.OPENROUTER_API_KEY) {
     try {
       const r = await askOpenRouterVision(effectivePrompt, imageBuffer);
@@ -351,7 +377,7 @@ async function queryVision(prompt, imageBuffer) {
       console.error('[Chatbot/Vision] OpenRouter failed, falling back to NVIDIA:', err.message);
     }
   }
-  // 2) NVIDIA Nemotron VL (key baked into utils/api.js) as the reliable default.
+  // 3) NVIDIA Nemotron VL (key baked into utils/api.js) as the reliable default.
   try {
     const text = await APIs.nvidiaVision(
       effectivePrompt,
@@ -365,9 +391,12 @@ async function queryVision(prompt, imageBuffer) {
   }
 }
 
-// Generate an image: try NVIDIA FLUX, then free Pollinations fallback.
+// Generate an image: try the Prexzy generators first, then NVIDIA FLUX, then
+// the free Pollinations fallback.
 // Returns a Buffer (ready to send) on success, or null on failure.
 async function generateImage(prompt) {
+  let out = await AIProviders.image(prompt).catch(() => null);
+  if (out && out.buffer && out.buffer.length > 0) return out.buffer;
   let buf = await APIs.nvidiaImage(prompt, { width: 1024, height: 1024, timeoutMs: 120000 });
   if (buf && buf.length > 0) return buf;
   buf = await APIs.pollinationsImage(prompt, { width: 1024, height: 1024, timeoutMs: 60000 });
@@ -376,7 +405,7 @@ async function generateImage(prompt) {
 }
 
 // Try the preferred model, then walk MODEL_PRIORITY, then a bare GPT call.
-async function getAIResponse(query, conversation, preferredModel = 'nvidia-chat', botName = null, userProfile = null, techName = null) {
+async function getAIResponse(query, conversation, preferredModel = 'askgpt5', botName = null, userProfile = null, techName = null) {
   const contextPrompt = buildContextPrompt(conversation, query, botName, userProfile, techName);
 
   let result = await queryAI(preferredModel, contextPrompt, 35000, query);
@@ -501,7 +530,7 @@ function createSilentSock(sock, chatId, originalMsg) {
         return async (jid, content, options = {}) => {
           if (content.react) return target.sendMessage(jid, content, options);
           if (content.image || content.video || content.audio || content.document || content.sticker) {
-            if (content.caption) content.caption = `${EMOTE} Here is your result!\n\n${content.caption}`;
+            if (content.caption) content.caption = `Here is your result!\n\n${content.caption}`;
             return target.sendMessage(jid, content, options);
           }
           if (content.edit) return { key: { id: 'suppressed' } };
@@ -541,7 +570,7 @@ async function executeMediaCommand(sock, msg, commandName, query, commandsMap) {
     };
 
     const silentSock = createSilentSock(sock, chatId, msg);
-    // Teddy X commands expect `execute(sock, msg, args, extra)`, where extra
+    // June X commands expect `execute(sock, msg, args, extra)`, where extra
     // carries from/sender/prefix. Provide a minimal but sufficient extra.
     await command.execute(silentSock, fakeMsg, args, {
       from: chatId,
@@ -739,7 +768,7 @@ function chatbotCapabilities(commandsMap) {
   }
 
   const lines = [
-    `${EMOTE} *Here is what I can do*`,
+    `*Here is what I can do*`,
     ``,
     `🧰 *Chat* — Chat naturally, remember recent conversations, and learn your preferences.`,
     `👁️ *Vision* — Analyze images and answer questions about them.`,
@@ -800,7 +829,7 @@ async function handleChatbotMessage(sock, msg, commandsMap) {
         const cleaned = cleanAIResponse(visionReply, botName, techName);
         const trimmed = trimResponse(cleaned, 1000);
         const greeting = getPersonalizedGreeting(profile);
-        const prefix = greeting ? `${greeting} ` : `${EMOTE} `;
+        const prefix = greeting ? `${greeting} ` : '';
 
         const conversation = loadConversation(senderJid);
         conversation.messages.push({ role: 'user', content: `[Image sent] ${caption}` });
@@ -816,12 +845,12 @@ async function handleChatbotMessage(sock, msg, commandsMap) {
         await sock.sendMessage(chatId, { text: `${prefix}${trimmed}` }, { quoted: msg });
       } else {
         await sock.sendMessage(chatId, {
-          text: `${EMOTE} _I received your image but couldn't analyse it right now. Try again or add a caption describing what you'd like to know!_`
+          text: `_I received your image but couldn't analyse it right now. Try again or add a caption describing what you'd like to know!_`
         }, { quoted: msg });
       }
     } catch (err) {
       console.error(`[${botName}] Vision error:`, err.message);
-      await sock.sendMessage(chatId, { text: `${EMOTE} _Image analysis failed. Please try again._` }, { quoted: msg });
+      await sock.sendMessage(chatId, { text: `_Image analysis failed. Please try again._` }, { quoted: msg });
     }
     return true;
   }
@@ -850,7 +879,7 @@ async function handleChatbotMessage(sock, msg, commandsMap) {
   if (pending && commandsMap) {
     clearPendingAction(senderJid, chatId);
     if (CANCEL_WORDS.includes(userText.toLowerCase()) || userText.length < 3) {
-      await sock.sendMessage(chatId, { text: `${EMOTE} Alright, cancelled!` }, { quoted: msg });
+      await sock.sendMessage(chatId, { text: `Alright, cancelled!` }, { quoted: msg });
       return true;
     }
     const executed = await executeMediaCommand(sock, msg, pending.command, userText, commandsMap);
@@ -912,11 +941,11 @@ async function handleChatbotMessage(sock, msg, commandsMap) {
         return true;
       }
       await sock.sendMessage(chatId, { react: { text: '❌', key: msg.key } });
-      await sock.sendMessage(chatId, { text: `${EMOTE} _Image generation failed. Try again in a moment._` }, { quoted: msg });
+      await sock.sendMessage(chatId, { text: `_Image generation failed. Try again in a moment._` }, { quoted: msg });
       return true;
     } catch (imgErr) {
       console.error(`[${botName}] Image gen error:`, imgErr.message);
-      await sock.sendMessage(chatId, { text: `${EMOTE} _Image generation error: ${imgErr.message}_` }, { quoted: msg });
+      await sock.sendMessage(chatId, { text: `_Image generation error: ${imgErr.message}_` }, { quoted: msg });
       return true;
     }
   }
@@ -927,7 +956,7 @@ async function handleChatbotMessage(sock, msg, commandsMap) {
     if (intent.vague) {
       setPendingAction(senderJid, chatId, intent.type, intent.command);
       const promptInfo = MEDIA_PROMPTS[intent.type];
-      await sock.sendMessage(chatId, { text: `${EMOTE} ${promptInfo?.ask || 'Sure! What would you like?'}` }, { quoted: msg });
+      await sock.sendMessage(chatId, { text: promptInfo?.ask || 'Sure! What would you like?' }, { quoted: msg });
       conversation.messages.push({ role: 'user', content: userText });
       conversation.messages.push({ role: 'assistant', content: promptInfo?.ask || 'Sure! What would you like?' });
       saveConversation(senderJid, conversation);
@@ -950,17 +979,17 @@ async function handleChatbotMessage(sock, msg, commandsMap) {
   try {
     await sock.sendPresenceUpdate('composing', chatId);
 
-    const aiResult = await getAIResponse(userText, conversation, cfg.preferredModel || 'nvidia-chat', botName, profile, techName);
+    const aiResult = await getAIResponse(userText, conversation, cfg.preferredModel || 'askgpt5', botName, profile, techName);
 
     if (!aiResult) {
-      await sock.sendMessage(chatId, { text: `${EMOTE} _I'm having trouble connecting right now. Try again in a moment._` }, { quoted: msg });
+      await sock.sendMessage(chatId, { text: `_I'm having trouble connecting right now. Try again in a moment._` }, { quoted: msg });
       return true;
     }
 
     const cleanedResponse = cleanAIResponse(aiResult.response, botName, techName);
     const finalResponse = trimResponse(cleanedResponse);
     const greeting = getPersonalizedGreeting(profile);
-    const prefix = greeting ? `${greeting} ` : `${EMOTE} `;
+    const prefix = greeting ? `${greeting} ` : '';
 
     conversation.messages.push({ role: 'user', content: userText });
     conversation.messages.push({ role: 'assistant', content: cleanedResponse });
@@ -982,7 +1011,7 @@ async function handleChatbotMessage(sock, msg, commandsMap) {
   }
 }
 
-// ── Status card / help menu builders (matches original Teddy X UX) ──────────
+// ── Status card / help menu builders (matches original June X UX) ──────────
 async function getDashboardGroupCount(sock) {
   try {
     const fetched = await sock.groupFetchAllParticipating();
@@ -999,9 +1028,9 @@ function buildStatusCard(cfg, prefix, groupCount) {
         : cfg.mode === 'groups' ? 'Groups'
           : cfg.mode === 'dms' ? 'DMs' : cfg.mode)
     : 'off';
-  const modelLabel = String(cfg.preferredModel || 'nvidia-chat').toUpperCase();
+  const modelLabel = String(cfg.preferredModel || 'askgpt5').toUpperCase();
   const name = cfg.chatbotName || 'TEDDY-XMD-ULTRA';
-  const tech = cfg.techName || 'Teddy_Ultra';
+  const tech = cfg.techName || 'TEDDY-XMD-ULTRA';
 
   return (
     '╭─⌈ ⚡ *' + name + ' Chatbot ⌋\n' +
@@ -1026,9 +1055,9 @@ function buildHelpMenu(cfg, prefix) {
     '╭─⌈ ⚡ *' + name + ' CHATBOT* ⌋\n' +
     '│ ' + on + '\n' +
     '│ 🎯 Mode: ' + cfg.mode + '\n' +
-    '│ 🤖 Model: ' + (cfg.preferredModel || 'nvidia-chat') + '\n' +
+    '│ 🤖 Model: ' + (cfg.preferredModel || 'askgpt5') + '\n' +
     '│ 🏷️ Name: ' + name + '\n' +
-    '│ 🏢 Tech: ' + (cfg.techName || 'Teddy_Ultra') + '\n' +
+    '│ 🏢 Tech: ' + (cfg.techName || 'TEDDY-XMD-ULTRA') + '\n' +
     '├─⊷ *' + prefix + 'chatbot on*\n│  └⊷ Enable everywhere\n' +
     '├─⊷ *' + prefix + 'chatbot off*\n│  └⊷ Disable chatbot\n' +
     '├─⊷ *' + prefix + 'chatbot groups*\n│  └⊷ Groups only\n' +
@@ -1105,7 +1134,7 @@ async function execute(sock, m, args, extra) {
     }
     const detailText = `╭─⌈ 👥 *GROUP DETAIL* ⌋\n├─⊷ *${group.name}*\n╰─⊷ 🆔 \`${group.gid}\``;
     try {
-      const { sendInteractiveMessage } = require('gifted-btns');
+      const { sendInteractiveMessage } = require('../../utils/teddyButtons');
       return await sendInteractiveMessage(sock, jid, {
         text: detailText,
         footer: cfg.chatbotName || defaultBotName(),
@@ -1145,7 +1174,7 @@ async function execute(sock, m, args, extra) {
   if (subCommand === 'model') {
     const modelName = (args[1] || '').toLowerCase();
     if (!modelName) {
-      const active = cfg.preferredModel || 'nvidia-chat';
+      const active = cfg.preferredModel || 'askgpt5';
       let modelList = `*AI Models:*\n`;
       for (const [key, model] of Object.entries(AI_MODELS)) {
         modelList += `${model.icon} ${model.name} (\`${key}\`)${key === active ? ' ✅' : ''}\n`;
@@ -1625,7 +1654,7 @@ async function execute(sock, m, args, extra) {
   }
 }
 
-// ── handleAutoReply — the interface Teddy X's handler.js calls ──────────────
+// ── handleAutoReply — the interface June X's handler.js calls ──────────────
 async function handleAutoReply(sock, msg, { from, isGroup, commands }) {
   try {
     const chatId = from || msg.key.remoteJid;
@@ -1641,9 +1670,9 @@ async function handleAutoReply(sock, msg, { from, isGroup, commands }) {
 
 module.exports = {
   name: 'chatbot',
-  description: 'TEDDY-XMD-ULTRA Ultra AI chatbot | intelligent replies, image/audio/video intents, per-user memory',
+  description: 'TEDDY-XMD-ULTRA AI chatbot | intelligent replies, image/audio/video intents, per-user memory',
   category: 'ai',
-  aliases: ['aichat', 'ai-chat', 'teddy-xmd-ultra', 'teddyai'],
+  aliases: ['aichat', 'ai-chat', 'junex', 'juneai'],
   usage: 'chatbot <on|off|groups|dms|both|model>',
   ownerOnly: true,
   execute,

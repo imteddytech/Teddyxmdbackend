@@ -1,5 +1,5 @@
 /**
- * TEDDY-XMD-ULTRA Ultra — Web Chat server (utils/webChat.js)
+ * TEDDY-XMD-ULTRA — Web Chat server (utils/webChat.js)
  *
  * Attaches an owner-only chat page to the existing keep-alive Express server,
  * so you can read and send WhatsApp messages from a browser tab.
@@ -50,7 +50,7 @@ const { proto: waProto } = require('@whiskeysockets/baileys');
 const { createWebChatStore } = require('./webChatStore');
 
 const PAGE_PATH = path.join(__dirname, 'webChatPage.html');
-const SESSION_COOKIE = 'teddy_web_session';
+const SESSION_COOKIE = 'june_web_session';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;   // 12 h
 const MAX_SESSIONS = 100;
 const MAX_TEXT_LEN = 4000;
@@ -60,9 +60,13 @@ const MEDIA_CACHE_TTL_MS = 30 * 60 * 1000;
 const MEDIA_CACHE_MAX_ENTRIES = 100;
 const MEDIA_CACHE_MAX_BYTES = 200 * 1024 * 1024;
 const AVATAR_CACHE_TTL_MS = 60 * 60 * 1000;
+// WhatsApp answers 401/404 for many contacts (no picture, or not allowed to see it).
+// Remember those misses so the web list refresh does not ask again every time.
+const AVATAR_MISS_TTL_MS = 6 * 60 * 60 * 1000;
+const AVATAR_ERROR_MISS_TTL_MS = 5 * 60 * 1000;
 const AVATAR_CACHE_MAX = 200;
 const PRESENCE_TTL_MS = 20 * 1000;
-const JID_RE = /^[0-9]{5,20}@(s\.whatsapp\.net|g\.us|lid|newsletter)$/;
+const JID_RE = /^[0-9]{5,20}(?::[0-9]+)?@(s\.whatsapp\.net|g\.us|lid|newsletter|bot)$/;
 const MSG_ID_RE = /^[A-Za-z0-9!#$%&'*+.^_|~=-]{1,128}$/;
 
 const LOGIN_PAGE = `<!DOCTYPE html>
@@ -180,7 +184,7 @@ const MAX_VOICE_BYTES = 10 * 1024 * 1024;
 function runFfmpeg(args, input) {
     return new Promise((resolve, reject) => {
         let bin = 'ffmpeg';
-        try { bin = require('./ffmpegPath')() || 'ffmpeg'; } catch (_) {}
+        try { bin = require('./media/ffmpegPath')() || 'ffmpeg'; } catch (_) {}
         const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
         const out = [];
         let errText = '';
@@ -451,9 +455,14 @@ function attachChatUI(app, deps) {
 
     /* ── presence (typing indicators) ───────────────────────────────────── */
 
+    let presenceLogged = false;
     function handlePresenceUpdate(id, presences) {
         try {
             if (!id || !presences) return;
+            if (!presenceLogged) {
+                presenceLogged = true;
+                try { log?.('[ PRESENCE ] receiving presence updates from WhatsApp', 'cyan'); } catch (_) {}
+            }
             let anyComposing = false;
             for (const [jid, data] of Object.entries(presences)) {
                 const last = data?.lastKnownPresence;
@@ -524,6 +533,67 @@ function attachChatUI(app, deps) {
         return reactions;
     }
 
+    // ── Native bot (@bot, e.g. Meta AI) diagnostics ──────────────────────────
+    // A bot chat is the one place where a message is addressed at a server object
+    // with no device list, so "did the ack ever come back, and under which chat?"
+    // is not answerable from the bubbles alone.
+    const botSentIds = new Map(); // message id -> { jid, ts }
+    const isBotJid = (j) => String(j || '').endsWith('@bot');
+    const botLog = (line) => { try { log?.(`[ BOT ] ${line}`, 'cyan'); } catch (_) {} };
+    // The prompt shape the library builds is selectable, and the ladder is short
+    // enough to walk in one deploy: each bot send takes the next rung so a single
+    // session tests all four. TEDDY_BOT_SEND pins one instead.
+    // The untried shape first: the inline envelope, then the ladder back towards
+    // what the phone sends.
+    // `context` first: the bot's replies to official-web prompts decrypt on this
+    // device, which is only possible if that prompt carried a messageSecret - so the
+    // working shape is a bare conversation plus a secret, not the extended text form.
+    const BOT_RUNGS = ['context', 'plain', 'extended', 'full', 'inline'];
+    let botRungIndex = 0;
+    const nextBotRung = () => {
+        const pinned = String(process.env.TEDDY_BOT_SEND || '').trim().toLowerCase();
+        if (BOT_RUNGS.includes(pinned)) return { mode: pinned, attempt: null };
+        const mode = BOT_RUNGS[botRungIndex % BOT_RUNGS.length];
+        botRungIndex += 1;
+        process.env.TEDDY_BOT_SEND = mode;
+        return { mode, attempt: botRungIndex };
+    };
+
+    const trackBotSend = (jid, id) => {
+        if (!isBotJid(jid) || !id) return;
+        const now = Date.now();
+        for (const [k, v] of botSentIds) if (now - v.ts > 15 * 60 * 1000) botSentIds.delete(k);
+        botSentIds.set(String(id), { jid, ts: now });
+    };
+
+    // Raw <ack> stanzas. The library turns an ack that carries an error into
+    // messages.update status ERROR, but it subscribes to 'CB:ack,class:message':
+    // if a stanza omits class='message' the handler never runs, no update is
+    // emitted and the bubble spins forever. Watch the tag itself so a rejected
+    // send shows a failure instead of an eternal clock.
+    function handleAck(node) {
+        try {
+            const attrs = node?.attrs || {};
+            const id = String(attrs.id || '');
+            const from = String(attrs.from || '');
+            const tracked = id ? botSentIds.get(id) : null;
+            if (!isBotJid(from) && !tracked) return;
+            const err = attrs.error != null ? String(attrs.error) : '';
+            botLog(
+                `ACK id=${id || '-'} from=${from || '-'} class=${attrs.class || 'none'}` +
+                ` error=${err || 'none'}${attrs.phash ? ' phash=' + attrs.phash : ''}`
+            );
+            if (!err) return;
+            // A rejected stanza will never get a receipt; record the failure so the
+            // tick renders as an error. The chat is the bot we addressed, not the
+            // ack's own 'from', which may be a bare server JID.
+            try {
+                const chatJid = canonicalChat(tracked?.jid || from);
+                chatStore.setMsgMeta(chatJid, id, { status: STATUS.ERROR });
+            } catch (_) {}
+        } catch (_) {}
+    }
+
     // messages.update — delivery/read receipts (ticks); some builds also
     // deliver reactions or poll votes through here.
     function handleMessageUpdate(updates) {
@@ -533,6 +603,10 @@ function attachChatUI(app, deps) {
                 linkKey(key);
                 const chatJid = canonicalChat(key.remoteJid);
                 const msgId = String(key.id);
+                if (typeof update?.status === 'number' && (isBotJid(key.remoteJid) || botSentIds.has(msgId))) {
+                    const why = JSON.stringify(update.messageStubParameters || update.messageStubType || '').slice(0, 200);
+                    botLog(`update id=${msgId} key.remoteJid=${key.remoteJid} chat=${chatJid} status=${update.status}${why && why !== '""' ? ' why=' + why : ''}`);
+                }
                 if (typeof update?.status === 'number') {
                     chatStore.setMsgMeta(chatJid, msgId, { status: update.status });
                 }
@@ -574,6 +648,20 @@ function attachChatUI(app, deps) {
     function handleReceiptUpdate(receipts) {
         try {
             for (const { key, receipt } of receipts || []) {
+                // Viewing a status sends a read receipt to the poster, and WhatsApp copies
+                // it to your other devices. That copy is the only way this side learns a
+                // status was watched on the phone, so the ring can go grey here too.
+                if (String(key?.remoteJid || '') === 'status@broadcast') {
+                    const poster = String(key?.participant || receipt?.userJid || '');
+                    if (poster) {
+                        const seen = receipt?.readTimestamp ? Number(receipt.readTimestamp) * 1000 : Date.now();
+                        if (seen > chatStore.getRead('status:' + poster)) {
+                            chatStore.setRead('status:' + poster, seen);
+                            try { log?.('[ STATUS ] viewed on another device — ring cleared', 'cyan'); } catch (_) {}
+                        }
+                    }
+                    continue;
+                }
                 if (!key?.id || !key?.remoteJid || !key?.fromMe) continue;
                 const type = receipt?.type;
                 const status = (type === 'read' || type === 'read-self' || type === 'played')
@@ -714,21 +802,45 @@ function attachChatUI(app, deps) {
 
     /* ── avatars ────────────────────────────────────────────────────────── */
 
+    const avatarMisses = new Map(); // jid -> { until }
+    const avatarInflight = new Map(); // jid -> Promise
+
     async function resolveAvatar(jid) {
         const cached = avatarCache.get(jid);
         if (cached && Date.now() - cached.ts < AVATAR_CACHE_TTL_MS) return cached;
+        const miss = avatarMisses.get(jid);
+        if (miss && Date.now() < miss.until) return null;
+        if (avatarInflight.has(jid)) return avatarInflight.get(jid);
+        const p = fetchAvatar(jid).finally(() => avatarInflight.delete(jid));
+        avatarInflight.set(jid, p);
+        return p;
+    }
+
+    async function fetchAvatar(jid) {
+        const markMiss = (ttl) => {
+            avatarMisses.set(jid, { until: Date.now() + ttl });
+            if (avatarMisses.size > AVATAR_CACHE_MAX) avatarMisses.delete(avatarMisses.keys().next().value);
+            return null;
+        };
         const sock = getSock();
         if (!sock || typeof sock.profilePictureUrl !== 'function') return null;
-        const chanMeta = jid.endsWith('@newsletter') ? await loadChannelMeta(jid) : null;
-        const url = chanMeta?.pictureUrl || await sock.profilePictureUrl(jid, 'image');
-        if (!url) return null;
-        const resp = await withTimeout(fetch(url), 8000);
-        if (!resp.ok) return null;
+        let url;
+        try {
+            const chanMeta = jid.endsWith('@newsletter') ? await loadChannelMeta(jid) : null;
+            url = chanMeta?.pictureUrl || await sock.profilePictureUrl(jid, 'image');
+        } catch (e) {
+            const code = e?.output?.statusCode;
+            return markMiss(code === 401 || code === 404 ? AVATAR_MISS_TTL_MS : AVATAR_ERROR_MISS_TTL_MS);
+        }
+        if (!url) return markMiss(AVATAR_MISS_TTL_MS);
+        const resp = await withTimeout(fetch(url), 8000).catch(() => null);
+        if (!resp || !resp.ok) return markMiss(AVATAR_ERROR_MISS_TTL_MS);
         const buf = Buffer.from(await resp.arrayBuffer());
-        if (!buf.length) return null;
+        if (!buf.length) return markMiss(AVATAR_ERROR_MISS_TTL_MS);
         const entry = { buf, mime: resp.headers.get('content-type') || 'image/jpeg', ts: Date.now() };
         if (avatarCache.size >= AVATAR_CACHE_MAX) avatarCache.delete(avatarCache.keys().next().value);
         avatarCache.set(jid, entry);
+        avatarMisses.delete(jid);
         return entry;
     }
 
@@ -749,6 +861,8 @@ function attachChatUI(app, deps) {
     }
 
     function chatDisplayName(jid, lastMsg) {
+        // Native bot chats (@bot, e.g. Meta AI) have no contact name on WhatsApp.
+        if (String(jid || '').endsWith('@bot')) return 'Meta AI';
         const canon = getJidMap().canonical(jid);
         if (canon.endsWith('@g.us')) return groupNames.get(canon) || null;
         const own = ownChatLabel(canon);
@@ -788,7 +902,7 @@ function attachChatUI(app, deps) {
         res.json({
             ok: true,
             botState: getBotState(),
-            loggedOut: deps.getLoggedOut ? deps.getLoggedOut() : (global.teddyLoggedOut === true),
+            loggedOut: deps.getLoggedOut ? deps.getLoggedOut() : (global.juneLoggedOut === true),
             number: sock?.user?.id ? String(sock.user.id).split(':')[0] : null,
             uptimeSeconds: Math.floor(process.uptime()),
             storedChats: store?.messages?.size || 0,
@@ -903,6 +1017,8 @@ function attachChatUI(app, deps) {
                     if (!m.key.fromMe && msgTs(m) > lastRead) unread++;
                 }
                 if (!last) continue;
+                // Never let a broadcast bucket pose as a chat (statuses belong to Updates).
+                if (last.key?.remoteJid && String(last.key.remoteJid).endsWith('@broadcast')) continue;
                 const name = chatDisplayName(jid, lastIn) || jid.split('@')[0];
                 const lastTs = last.messageTimestamp ? Number(last.messageTimestamp) * 1000 : null;
                 const preview = String(slimMessage(last).text || '').slice(0, 100);
@@ -960,8 +1076,36 @@ function attachChatUI(app, deps) {
                 unread: c.unread > 0 ? c.unread : (manual ? 1 : 0),
             };
         });
+        // Status ring: a direct chat whose contact posted a status in the window.
+        // The chat list draws the ring and the ring opens the status, as WhatsApp does.
+        {
+            const statusSince = Date.now() - STATUS_WINDOW_MS;
+            const posters = new Map();
+            for (const p of chatStore.statusPosters(statusSince)) posters.set(digits(p.sender), p);
+            for (const c of chats) {
+                if (c.isGroup) continue;
+                let hit = null;
+                for (const j of getJidMap().related(c.jid)) {
+                    const p = posters.get(digits(j));
+                    if (p) { hit = p; break; }
+                }
+                if (!hit) continue;
+                const read = chatStore.getRead('status:' + hit.sender);
+                c.status = {
+                    sender: hit.sender,
+                    count: hit.count,
+                    lastTs: hit.lastTs,
+                    unread: chatStore.countStatusesSince(hit.sender, Math.max(read, statusSince)),
+                };
+            }
+        }
         chats.sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || ((b.lastTs || 0) - (a.lastTs || 0)));
         refreshGroupNames(chats.slice(0, MAX_GROUP_NAME_FETCHES));
+        // Subscribe to presence for the chats on screen, as WhatsApp Web does, so
+        // online / last seen is known before a conversation is opened.
+        try {
+            for (const c of chats.slice(0, 20)) if (!c.isGroup) subscribePresence(c.jid);
+        } catch (_) {}
         res.json({ ok: true, chats: chats.slice(0, limit) });
     });
 
@@ -986,13 +1130,15 @@ function attachChatUI(app, deps) {
     // Ask WhatsApp to keep us subscribed to a chat's presence (last seen,
     // typing, recording). Re-subscribe at most every 10 minutes.
     function subscribePresence(jid) {
-        const now = Date.now();
-        if ((subscribed.get(jid) || 0) > now - 10 * 60 * 1000) return;
-        subscribed.set(jid, now);
         const sock = getSock();
-        if (sock && typeof sock.presenceSubscribe === 'function') {
-            Promise.resolve().then(() => sock.presenceSubscribe(jid)).catch(() => {});
-        }
+        if (!sock || typeof sock.presenceSubscribe !== 'function') return;
+        const now = Date.now();
+        const prev = subscribed.get(jid);
+        // Subscriptions belong to a socket: after a reconnect the old one is dead, so
+        // remembering "already subscribed" by jid alone silenced presence for 10 minutes.
+        if (prev && prev.sock === sock && now - prev.ts < 10 * 60 * 1000) return;
+        subscribed.set(jid, { ts: now, sock });
+        Promise.resolve().then(() => sock.presenceSubscribe(jid)).catch(() => {});
     }
 
     // A message row rebuilt from SQLite (after a restart, or older history). When the saved
@@ -1076,7 +1222,15 @@ function attachChatUI(app, deps) {
         // Opening a chat marks it read → the sender sees blue ticks.
         markChatRead(jid, all);
         const mine = myDigits();
-        const memDtos = list.map((m) => slimMessage(m, metas.get(m?.key?.id), mine));
+        const memDtos = list.map((m) => {
+            const dto = slimMessage(m, metas.get(m?.key?.id), mine);
+            // Saved contacts beat profile names here too (same rule as the chat list).
+            if (dto && !dto.fromMe && dto.pushName) {
+                const saved = chatStore.phonebookName(dto.sender || m?.key?.participant || '');
+                if (saved) dto.pushName = saved;
+            }
+            return dto;
+        });
         const indexDtos = dbFill.map((r) => dbRowToDto(r, metas.get(r.id) || {}, mine));
         const dtos = indexDtos.concat(memDtos)
             .filter((d) => !d.hidden) // protocol rows are not shown; the target carries the state
@@ -1091,6 +1245,23 @@ function attachChatUI(app, deps) {
                         d.quoted.pushName = qm.pushName || '';
                         d.quoted.fromMe = !!qm.key?.fromMe;
                         break;
+                    }
+                }
+            }
+            // WhatsApp labels your own quotes "You", and prefers the saved contact
+            // name over the profile name for everyone else. A quote can name the
+            // sender by LID, by phone number or by device address, and the saved
+            // name lives under whichever one the address book used, so try them all.
+            if (d.quoted) {
+                if (d.quoted.fromMe) d.quoted.pushName = 'You';
+                else {
+                    const sender = String(d.quoted.sender || '');
+                    const addresses = [];
+                    try { addresses.push(...getJidMap().related(sender)); } catch (_) {}
+                    addresses.push(sender);
+                    for (const j of addresses) {
+                        const saved = j && chatStore.phonebookName(j);
+                        if (saved) { d.quoted.pushName = saved; break; }
                     }
                 }
             }
@@ -1366,6 +1537,42 @@ function attachChatUI(app, deps) {
         return [{ key, messageTimestamp: Math.floor(Number(tsMs) / 1000) }];
     }
 
+    // TEMP debug (archive): log what we sent and what WhatsApp answers on the regular_low
+    // app-state collection, so we can tell a dropped packet from an incomplete one.
+    function watchArchiveReply(sock, action, target, lastMsg) {
+        const ws = sock?.ws;
+        const k = lastMsg?.key || {};
+        console.log(`[archive-debug] ${action} sent: target=${target} collection=regular_low last=${k.id}/fromMe=${k.fromMe}/participant=${k.participant || '-'}/ts=${lastMsg?.messageTimestamp}`);
+        if (!ws || typeof ws.on !== 'function') { console.log('[archive-debug] no socket handle, cannot watch replies'); return () => {}; }
+        const started = Date.now();
+        let seen = 0;
+        const describe = (node) => {
+            const kids = Array.isArray(node?.content) ? node.content : [];
+            const sync = kids.find((c) => c?.tag === 'sync');
+            const coll = (sync && Array.isArray(sync.content)) ? sync.content.find((c) => c?.tag === 'collection') : null;
+            const err = kids.find((c) => c?.tag === 'error') || (coll && Array.isArray(coll.content) ? coll.content.find((c) => c?.tag === 'error') : null);
+            const name = coll?.attrs?.name;
+            return { type: node.attrs?.type, id: node.attrs?.id, collection: name, version: coll?.attrs?.version, collectionType: coll?.attrs?.type,
+                children: coll && Array.isArray(coll.content) ? coll.content.map((c) => c.tag).join(',') : '', error: err ? `${err.attrs?.code || ''} ${err.attrs?.text || ''}`.trim() : null };
+        };
+        const onFrame = (frame) => {
+            try {
+                if (!frame || frame instanceof Uint8Array || frame.tag !== 'iq') return;
+                const d = describe(frame);
+                if (d.collection !== 'regular_low' && !d.error) return;
+                seen++;
+                console.log(`[archive-debug] ${action} reply #${seen} after ${Date.now() - started}ms: ${JSON.stringify(d)}`);
+            } catch (_) {}
+        };
+        ws.on('frame', onFrame);
+        const timer = setTimeout(() => {
+            ws.off('frame', onFrame);
+            if (!seen) console.log(`[archive-debug] ${action}: no regular_low reply from WhatsApp within 15s (packet may not be acknowledged)`);
+        }, 15000);
+        if (timer.unref) timer.unref();
+        return () => {};
+    }
+
     // Calls tab: newest first, with a readable name for each chat.
     app.get('/api/calls', requireAuth, (req, res) => {
         const rows = chatStore.listCalls(100).map((c) => {
@@ -1446,21 +1653,29 @@ function attachChatUI(app, deps) {
             if (typeof jid !== 'string' || !JID_RE.test(jid)) return res.status(400).json({ ok: false, error: 'invalid jid' });
             const ACTIONS = ['archive', 'unarchive', 'pin', 'unpin', 'markRead', 'markUnread'];
             if (!ACTIONS.includes(action)) return res.status(400).json({ ok: false, error: 'unknown action' });
-            // Archive and unarchive from the web are paused: they coincided with session conflicts that force a relink.
-            if (action === 'archive' || action === 'unarchive') {
-                return res.status(501).json({ ok: false, error: 'Archive and unarchive from the web are paused while a session conflict is investigated. Nothing was changed.' });
-            }
             const sock = getSock();
             if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
             if (typeof sock.chatModify !== 'function') return res.status(501).json({ ok: false, error: 'chat actions are not supported by this bot version' });
 
             const canon = getJidMap().canonical(jid);
+            // Archive state is keyed by the address the phone uses for the chat. For 1:1 chats
+            // that is the LID, not the phone number, so a patch sent under the number is accepted
+            // but never shows on the phone. Send archive/unarchive under the LID.
+            const isArchiveAction = action === 'archive' || action === 'unarchive';
+            const addresses = getJidMap().related(canon);
+            let target = canon;
+            if (isArchiveAction && !canon.endsWith('@g.us')) {
+                const lid = addresses.find((a) => a.endsWith('@lid'));
+                if (!lid) return res.status(409).json({ ok: false, error: 'WhatsApp address (LID) for this chat is not known yet, so nothing was changed' });
+                target = lid;
+            }
+            const orderedAddresses = [target, ...addresses.filter((a) => a !== target)];
             // WhatsApp needs the newest message to sync archive and read state.
             let lastMessages = null;
             if (['archive', 'unarchive', 'markRead', 'markUnread'].includes(action)) {
                 // WhatsApp can log every linked device out if chatModify gets incomplete data
                 // (Baileys docs). So the last message must be complete, or the action is skipped.
-                for (const k of getJidMap().related(canon)) {
+                for (const k of orderedAddresses) {
                     const msgs = store?.messages?.get(k);
                     if (!msgs || !msgs.size) continue;
                     const last = Array.from(msgs.values()).filter((m) => m?.key).pop();
@@ -1469,7 +1684,7 @@ function attachChatUI(app, deps) {
                 }
                 // Archived chats are often not in memory any more; use the newest stored message.
                 if (!lastMessages) {
-                    for (const k of getJidMap().related(canon)) {
+                    for (const k of orderedAddresses) {
                         const lk = chatStore.latestKey(k);
                         if (!lk) continue;
                         const participant = lk.sender && lk.sender !== k ? lk.sender : null;
@@ -1490,8 +1705,12 @@ function attachChatUI(app, deps) {
             }[action];
             global.lastWebChatAction = `${action} @ ${new Date().toISOString()}`;
             try {
-                await sock.chatModify(modify, canon);
+                if (isArchiveAction) global.archiveCapture?.start(120000);
+                if (isArchiveAction) watchArchiveReply(sock, action, target, lastMessages?.[0]);
+                await sock.chatModify(modify, target);
+                if (isArchiveAction) console.log(`[archive-debug] ${action}: chatModify resolved (WhatsApp returned a result for the patch)`);
             } catch (err) {
+                if (isArchiveAction) console.log(`[archive-debug] ${action} failed before WhatsApp answered: ${err?.message || err}`);
                 throw err;
             }
 
@@ -1798,15 +2017,72 @@ function attachChatUI(app, deps) {
             if (!sock || typeof sock.sendMessage !== 'function') {
                 return res.status(503).json({ ok: false, error: 'bot is not connected' });
             }
+            if (isBotJid(jid)) {
+                // A bot send that never acks cannot be diagnosed from the UI: open the
+                // wire capture so the outgoing stanza (and any reply) prints in full.
+                try {
+                    global.archiveCapture?.start?.(20000);
+                    botLog('wire capture open 20s — outgoing stanza follows');
+                } catch (_) {}
+                // Start every bot send from a clean Signal session, fetched the way a
+                // client fetches one. Two things were wrong before: a session record
+                // cannot be dropped by JID string (it lives under the protocol address,
+                // `user.device`, server stripped), and `force` makes the server answer an
+                // identity query (reason='identity') rather than a plain key bundle. Both
+                // are fixed here, so each attempt is a first-contact prekey message built
+                // from a normal bundle.
+                try { sock.userDevicesCache?.delete?.(jid); } catch (_) {}
+                try {
+                    const address = sock.signalAddressFor?.(jid);
+                    if (typeof sock.deleteSignalSession === 'function') {
+                        await sock.deleteSignalSession([jid]);
+                        botLog(`dropped the bot's signal session (address ${address || 'unknown'})`);
+                    } else {
+                        botLog('library cannot drop the bot signal session - old dist installed');
+                    }
+                    const fetched = await sock.assertSessions?.([jid]);
+                    botLog(`session fetch for ${jid}: ${fetched ? 'server queried' : 'no fetch issued'}`);
+                } catch (e) { botLog(`session reset failed: ${e.message}`); }
+            }
             const mentions = Array.isArray(req.body?.mentions)
                 ? req.body.mentions.filter((j) => typeof j === 'string' && JID_RE.test(j)).slice(0, 50)
                 : [];
             if (mentions.length && payload && typeof payload === 'object') payload.mentions = mentions;
+            let rung = null;
+            let attempt = null;
+            if (isBotJid(jid)) {
+                const next = nextBotRung();
+                rung = next.mode;
+                attempt = next.attempt;
+            }
             const sent = await sock.sendMessage(jid, payload, quoted ? { quoted } : undefined);
             // Keep our own outgoing message in the recent store + search index.
             try { store?.storeMessage?.(jid, sent); } catch (_) {}
             try { chatStore.logMessage(sent); } catch (_) {}
-            try { chatStore.setMsgMeta(jid, sent?.key?.id, { status: STATUS.PENDING }); } catch (_) {}
+            if (isBotJid(jid)) {
+                trackBotSend(jid, sent?.key?.id);
+                // The presence of messageSecret proves prepareMessageForBot ran: the
+                // 1.4.9 dist mints one, 1.4.8 never does. "NO" means the old library
+                // is still installed on this deploy.
+                const hasSecret = !!sent?.message?.messageContextInfo?.messageSecret;
+                botLog(`send id=${sent?.key?.id} to=${jid} returnedStatus=${sent?.status} messageSecret=${hasSecret ? 'yes' : 'NO'}`);
+                const shape = Object.keys(sent?.message || {}).join('|') || 'empty';
+                botLog(`rung mode=${rung}${attempt ? ` attempt=${attempt}/${BOT_RUNGS.length}` : ' pinned'} sent=${shape}`);
+                const watchId = String(sent?.key?.id || '');
+                if (watchId) {
+                    setTimeout(() => {
+                        const st = chatStore.getMsgMeta(jid, watchId)?.status;
+                        if (typeof st !== 'number' || st <= 1) botLog(`NO ACK after 8s id=${watchId} status=${st ?? 'none'} rung=${rung}`);
+                    }, 8000).unref?.();
+                }
+            }
+            // A server-acked bot stanza can be acknowledged before sendMessage
+            // resolves; writing PENDING afterwards would erase that ack and leave
+            // the bubble spinning forever.
+            try {
+                const prev = chatStore.getMsgMeta(jid, sent?.key?.id)?.status;
+                if (typeof prev !== 'number') chatStore.setMsgMeta(jid, sent?.key?.id, { status: STATUS.PENDING });
+            } catch (_) {}
             if (quoted) {
                 // Fallback descriptor if the sent echo lacks contextInfo.
                 try {
@@ -1886,11 +2162,54 @@ function attachChatUI(app, deps) {
         } catch (_) {}
     }
 
+    // Field-by-field shape of a bot message's contextInfo. Printing the object whole
+    // spends its budget on the capability list and loses the thread, which is the
+    // part we need to compare against the official client.
+    const describeBotContext = (ctx) => {
+        if (!ctx) return 'none';
+        try {
+            const botMeta = ctx.botMetadata || {};
+            const capabilities = botMeta.capabilityMetadata?.capabilities;
+            const threads = Array.isArray(ctx.threadId) ? ctx.threadId : [];
+            const extra = Object.keys(botMeta).filter(
+                (k) => !['personaId', 'capabilityMetadata', 'botThreadInfo'].includes(k)
+            );
+            return [
+                `fields=${Object.keys(ctx).join('|') || 'empty'}`,
+                `secret=${ctx.messageSecret?.length || 0}`,
+                `botSecret=${ctx.botMessageSecret?.length || 0}`,
+                `persona=${botMeta.personaId || '-'}`,
+                `caps=${Array.isArray(capabilities) ? capabilities.length : 'none'}`,
+                `thread=${
+                    threads
+                        .map((t) => `${t?.threadType ?? '-'}:${t?.threadKey?.id || '-'}@${t?.threadKey?.remoteJid || '-'}:fromMe=${t?.threadKey?.fromMe}`)
+                        .join(';') || 'none'
+                }`,
+                `botThreadInfo=${botMeta.botThreadInfo?.clientInfo?.type ?? '-'}`,
+                `botMetaAlso=${extra.join('|') || '-'}`
+            ].join(' ');
+        } catch (e) {
+            return `unreadable: ${e.message}`;
+        }
+    };
+
     function logMessage(msg) {
         try {
             // Learn LID ↔ PN pairs from the message's alternate address.
             linkKey(msg?.key);
             const inner = unwrapMessage(msg?.message || {});
+            if (isBotJid(msg?.key?.remoteJid)) {
+                const keys = Object.keys(inner || {}).join(',') || 'empty';
+                botLog(`reply id=${msg?.key?.id} fromMe=${!!msg?.key?.fromMe} content=${keys}`);
+                // A copy of a prompt sent by the phone shows how the official client
+                // formats a bot message; ours must match it. Summarise by field rather
+                // than dumping JSON, whose capability list alone would truncate the
+                // thread that follows it.
+                try {
+                    const ctx = inner?.messageContextInfo || inner?.deviceSentMessage?.message?.messageContextInfo;
+                    botLog(`ctx ${describeBotContext(ctx)}`);
+                } catch (_) {}
+            }
             rememberSecret(msg, inner);
             if (inner.protocolMessage) { handleProtocol(inner, msg); return; }
             if (secretEditOf(inner)) { handleSecretEdit(msg, secretEditOf(inner)); return; }
@@ -2166,7 +2485,7 @@ function attachChatUI(app, deps) {
 
     /* ── read receipts, reactions, edits etc. stay below ─────────────── */
 
-    return { logMessage, logCall, handleChats, handlePresenceUpdate, handleMessageUpdate, handleReactions, handleReceiptUpdate, handleLidMapping, handleMessagesDelete, handleContacts, handleHistorySync };
+    return { savedNameCount: () => chatStore.savedContacts().length, logMessage, logCall, handleChats, handlePresenceUpdate, handleMessageUpdate, handleReactions, handleReceiptUpdate, handleLidMapping, handleMessagesDelete, handleContacts, handleHistorySync, handleAck };
 }
 
 module.exports = { attachChatUI };

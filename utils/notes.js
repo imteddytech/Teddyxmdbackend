@@ -9,10 +9,10 @@
  * Media notes (option 3 — full mirroring): the bytes are stored BOTH as a
  * local cache file (data/notes/<user>/<id>.<ext>, fast playback) AND as a
  * base64 copy in the 'user_notes_media' KV namespace — which mirrors to the
- * teddyDb through the existing kv_store resource and restores on boot. Media
+ * June DB through the existing kv_store resource and restores on boot. Media
  * therefore survives ephemeral redeploys (Render free etc.).
  *
- * Size cap rationale: the teddyDb API accepts request bodies up to 8MB;
+ * Size cap rationale: the June DB API accepts request bodies up to 8MB;
  * base64 inflates by 4/3 plus JSON wrapper → 5MB media is the safe ceiling.
  *
  * Reminders: 'note_reminders' KV + an in-process scheduler (pinger pattern):
@@ -30,7 +30,7 @@ const REMINDERS_KEY = 'pending';
 const MAX_NOTES = 100;                    // total notes per user (text + media)
 const MAX_TEXT = 1000;                    // characters per text note / caption
 const MAX_MEDIA_NOTES = 20;               // media notes per user
-const MAX_MEDIA_BYTES = 5 * 1024 * 1024;  // 5MB (teddyDb body limit is 8MB)
+const MAX_MEDIA_BYTES = 5 * 1024 * 1024;  // 5MB (June DB body limit is 8MB)
 const PAGE_SIZE = 15;
 
 const KIND_META = {

@@ -58,12 +58,12 @@ function diskFreeBytes(targetPath = process.cwd()) {
 function createDiskManager(options = {}) {
   const root = path.resolve(options.root || process.cwd());
   const minimumFreeBytes = Number(options.minimumFreeBytes) ||
-    (Number(process.env.TEDDY_MIN_FREE_MB) || 100) * 1024 * 1024;
+    (Number(process.env.TEDDY_MIN_FREE_MB ?? process.env.TEDDY_MIN_FREE_MB) || 100) * 1024 * 1024;
   const intervalMs = Number(options.intervalMs) ||
-    (Number(process.env.TEDDY_DISK_CHECK_MS) || 5 * 60 * 1000);
+    (Number(process.env.TEDDY_DISK_CHECK_MS ?? process.env.TEDDY_DISK_CHECK_MS) || 5 * 60 * 1000);
   const cleanup = typeof options.cleanup === 'function' ? options.cleanup : () => {};
   const cleanupCooldownMs = Number(options.cleanupCooldownMs) ||
-    (Number(process.env.TEDDY_DISK_CLEANUP_COOLDOWN_MS) || 15 * 60 * 1000);
+    (Number(process.env.TEDDY_DISK_CLEANUP_COOLDOWN_MS ?? process.env.TEDDY_DISK_CLEANUP_COOLDOWN_MS) || 15 * 60 * 1000);
   let timer = null;
   let last = { freeBytes: null, low: false, checkedAt: null, cleanupAt: null };
   let running = false;

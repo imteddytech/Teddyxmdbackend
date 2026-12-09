@@ -1,42 +1,104 @@
-/**
- * Message Handler - Processes incoming messages and executes commands
- */
-
 const database = require('./database');
-const { loadCommands, watchCommands } = require('./utils/commandLoader');
-const commandToggle = require('./utils/commandToggle');
-const { addMessage, getActiveUsers, getInactiveUsers } = require('./utils/groupstats');
+const { getMode } = require('./utils/botMode');
+
+// Replies quote the real incoming message and nothing else: the send options
+// are always exactly `{ quoted: msg }`. Any other option is dropped here so no
+// caller can reintroduce a fabricated quote card.
+function sendBotMessage(sock, jid, payload, options = {}) {
+  return sock.sendMessage(jid, payload, options.quoted ? { quoted: options.quoted } : {});
+}
+
+const HELP_BAR = '━━━━━━━━━━━━━━━━━━━━';
+
+function commandHelpTitle(title) {
+  const raw = String(title || 'COMMAND HELP').trim();
+  const labels = { savestatus: 'SAVE STATUS', save: 'SAVE STATUS' };
+  return labels[raw.toLowerCase()] || raw
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/[._-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+}
+
+function isHelpReply(text) {
+  return /(?:^|\n)\s*(?:[*_`]*(?:usage|commands?|options?|examples?|manual|set mode|available|valid options)\b)/i.test(text)
+    || /\b(?:use|choose|select)\s+\.?[a-z][\w-]*\s+(?:for|to|with)\b/i.test(text);
+}
+
+function formatCommandHelp(text, title) {
+  const value = String(text ?? '').trim();
+  if (!value || !isHelpReply(value) || value.startsWith('╭' + HELP_BAR)) return text;
+  return [
+    `╭${HELP_BAR}`,
+    `┃ ◈ *${commandHelpTitle(title)}*`,
+    `┣${HELP_BAR}`,
+    ...value.split(/\r?\n/).map((line) => `┃ ${line}`),
+    `╰${HELP_BAR}`,
+  ].join('\n');
+}
+
+function createExtraReply(sock, jid, msg, formatText = (text) => text, helpTitle = 'COMMAND HELP') {
+  return (value) => {
+    const payload = value && typeof value === 'object'
+      ? value
+      : { text: formatCommandHelp(formatText(String(value ?? '')), helpTitle) };
+    return sock.sendMessage(jid, payload, { quoted: msg });
+  };
+}
+
+function isExplicitSelfCommand(msg) {
+  const content = msg?.message?.ephemeralMessage?.message || msg?.message || {};
+  if (content.buttonsResponseMessage || content.templateButtonReplyMessage || content.interactiveResponseMessage) {
+    return true;
+  }
+  const text = String(
+    content.conversation ||
+    content.extendedTextMessage?.text ||
+    content.imageMessage?.caption ||
+    content.videoMessage?.caption ||
+    ''
+  ).trim();
+  const prefix = String(database.getBotSetting('prefix') ?? '.');
+  if (text) {
+    if (Boolean(prefix) && text.startsWith(prefix)) return true;
+    if (!prefix) {
+      const commandName = text.split(/\s+/)[0].toLowerCase();
+      if (commands?.has(commandName)) return true;
+    }
+  }
+
+  // A sticker or one-emoji reply is an explicit view-once trigger when it
+  // quotes a message. Allow that owner action without allowing arbitrary bot
+  // stickers/emojis to re-enter the pipeline.
+  const triggerContent = getMessageContent(msg) || content;
+  const triggerText = triggerContent?.extendedTextMessage?.text || triggerContent?.conversation || '';
+  const trigger = isStickerTrigger(triggerContent) || isSingleEmojiTrigger(triggerText);
+  if (!trigger) return false;
+  const context = getMessageContextInfo(triggerContent);
+  return Boolean(context?.quotedMessage || context?.stanzaId);
+}
+
+const { loadCommands, watchCommands } = require('./utils/commands/commandLoader');
+const { viewOnceCacheKey, findCachedViewOnceEntry } = require('./utils/viewOnce/viewOnceCache');
+const { revealViewOnce, getMessageContextInfo, isViewOnceMessage, isSingleEmojiTrigger, isStickerTrigger } = require('./utils/viewOnce/viewOnce');
+const { getDeliveryMode, getAutoViewOnceEnabled } = require('./utils/viewOnce/viewOnceSettings');
+const commandToggle = require('./utils/commands/commandToggle');
+const { addMessage, getActiveUsers, getInactiveUsers } = require('./utils/runtime/groupstats');
 const { jidDecode, jidEncode } = require('@whiskeysockets/baileys');
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
-
-
-// TEDDY-XMD ULTRA shared command reply frame. Existing framed messages are
-// left untouched; ordinary command replies receive the same branded layout.
-function formatTeddyCommandReply(value) {
-  const text = String(value ?? '');
-  if (!text.trim() || /^(?:┏|╭|╔|┌)/u.test(text.trimStart())) return text;
-  const lines = text.split(/\r?\n/);
-  return [
-    '┏━━❐✧ *TEDDY-XMD ULTRA* ✧❐',
-    ...lines.map(line => `┃✦ ${line}`),
-    '┗━━━━━━━━━━━━━'
-  ].join('\n');
-}
-
-// Group metadata cache to prevent rate limiting
+const util = require('util');
 const groupMetadataCache = new Map();
-const CACHE_TTL = 300000; // 5 minute cache (was 1 min)
+const CACHE_TTL = 300000;
 
-// Bot-admin status cache — avoids live API call on every message
 const botAdminCache = new Map();
-const BOT_ADMIN_TTL = 120000; // 2 minutes
+const BOT_ADMIN_TTL = 120000;
 
-// Settings caches — avoids disk reads on every message
 let _arSettingsCache   = null;
 let _arSettingsExpiry  = 0;
-const SETTINGS_CACHE_TTL = 8000; // 8 seconds
+const SETTINGS_CACHE_TTL = 8000;
 
 function getCachedArSettings() {
   if (_arSettingsCache && Date.now() < _arSettingsExpiry) return _arSettingsCache;
@@ -47,104 +109,53 @@ function getCachedArSettings() {
   return _arSettingsCache;
 }
 
-// Invalidate settings caches when commands change them (called by set commands)
 global.invalidateSettingsCache = () => {
   _arSettingsCache  = null;
   botAdminCache.clear();
 };
 
-// ── ViewOnce Reveal Cache ────────────────────────────────────────────────────
-// Shared cache so the handler and .vv command can resolve the same original message.
-// Key: message ID (string)   Value: original full message object
-const voCache = global.viewOnceCache || (global.viewOnceCache = new Map());
+const voCache = new Map();
+const VO_CACHE_TTL = 10 * 60 * 1000;
 
-// Resolve the bot's own JID once, consistently, wherever we need to DM ourselves.
-const getSelfJid = (sock) => sock.user.id.split(':')[0] + '@s.whatsapp.net';
+const VO_WRAPPERS = ['viewOnceMessageV2Extension', 'viewOnceMessageV2', 'viewOnceMessage'];
+const MESSAGE_WRAPPERS = ['ephemeralMessage', ...VO_WRAPPERS, 'documentWithCaptionMessage'];
+const VO_MEDIA_TYPES = ['imageMessage', 'videoMessage', 'audioMessage', 'stickerMessage', 'documentMessage'];
 
+const getSelfJid = (sock) => {
+  const id = sock.user?.id;
+  if (!id) return '';
+  return id.includes(':') ? `${id.split(':')[0]}@s.whatsapp.net` : id;
+};
+
+function isViewOnceMessageContent(message) {
+  let current = message || {};
+  for (let depth = 0; depth < 8; depth++) {
+    if (VO_WRAPPERS.some(key => current[key])) return true;
+    const wrapper = MESSAGE_WRAPPERS.find(key => current[key]?.message);
+    if (!wrapper) return VO_MEDIA_TYPES.some(key => current[key]?.viewOnce === true);
+    current = current[wrapper].message;
+  }
+  return false;
+}
 
 function cacheViewOnceMsg(msg) {
   try {
-    const id = msg?.key?.id;
-    if (!id || !msg.message) return;
-
-    // Cache every incoming message, not only messages whose wrapper is
-    // immediately recognizable as View Once. Some Baileys builds normalize
-    // or wrap the payload differently before command processing; filtering
-    // here can cause a false cache miss when .vv2 is used later.
-    // Keep the original object/key intact for downloadMediaMessage().
-    voCache.set(String(id), msg);
-
-    // Keep the cache bounded; remove oldest entries first.
-    while (voCache.size > 500) {
-      const firstKey = voCache.keys().next().value;
-      voCache.delete(firstKey);
+    const id = msg.key?.id;
+    if (!id) return;
+    if (!isViewOnceMessageContent(msg.message)) return;
+    const entry = { msg, expires: Date.now() + VO_CACHE_TTL };
+    const chatIds = [...new Set([msg.key?.remoteJid, msg.key?.remoteJidAlt]
+      .filter(value => typeof value === 'string' && value))];
+    for (const chatId of chatIds) voCache.set(viewOnceCacheKey(chatId, id), entry);
+    if (voCache.size % 20 === 0) {
+      const now = Date.now();
+      for (const [k, v] of voCache) { if (v.expires < now) voCache.delete(k); }
     }
-  } catch (error) {
-    console.error('[VIEWONCE CACHE ERROR]', error?.message || error);
-  }
+  } catch (_) {}
 }
 
-
-/** Reveal a cached view-once message and DM the media to targetJid. */
-async function revealVoToDM(sock, originalMsg, targetJid) {
-  const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
-  const { createTempFilePath, deleteTempFile } = require('./utils/tempManager');
-
-  const VO_WRAPPERS = ['viewOnceMessageV2Extension', 'viewOnceMessageV2', 'viewOnceMessage'];
-  const MEDIA_DL = { imageMessage: 'image', videoMessage: 'video', audioMessage: 'audio' };
-
-  let raw = originalMsg.message || {};
-  // Unwrap ephemeral layer
-  if (raw.ephemeralMessage?.message) raw = raw.ephemeralMessage.message;
-
-  let innerMsg = null, mtype = null, dlType = null;
-  for (const wrapper of VO_WRAPPERS) {
-    const inner = raw[wrapper]?.message;
-    if (inner) {
-      mtype = Object.keys(inner).find(k => MEDIA_DL[k]);
-      if (mtype) { innerMsg = inner; dlType = MEDIA_DL[mtype]; break; }
-    }
-  }
-  // Direct viewOnce flag fallback
-  if (!innerMsg) {
-    for (const [mt, dl] of Object.entries(MEDIA_DL)) {
-      if (raw[mt]?.viewOnce) {
-        innerMsg = { [mt]: { ...raw[mt], viewOnce: false } };
-        mtype = mt; dlType = dl; break;
-      }
-    }
-  }
-  if (!innerMsg || !mtype) return false;
-
-  let tmpPath = null;
-  try {
-    tmpPath = createTempFilePath('vvo', mtype === 'imageMessage' ? 'jpg' : 'mp4');
-    const writeStream = require('fs').createWriteStream(tmpPath);
-    const dlStream = await downloadContentFromMessage(innerMsg[mtype], dlType);
-    await new Promise((res, rej) => {
-      dlStream.pipe(writeStream);
-      writeStream.on('finish', res);
-      writeStream.on('error', rej);
-      dlStream.on('error', rej);
-    });
-    const caption = innerMsg[mtype]?.caption || '';
-    if (mtype === 'imageMessage') {
-      await sock.sendMessage(targetJid, { image: { url: tmpPath }, caption: caption || '🖼️ *ViewOnce Image*' });
-    } else if (mtype === 'videoMessage') {
-      await sock.sendMessage(targetJid, { video: { url: tmpPath }, caption: caption || '🎬 *ViewOnce Video*', mimetype: 'video/mp4' });
-    } else {
-      await sock.sendMessage(targetJid, { audio: { url: tmpPath }, mimetype: innerMsg[mtype]?.mimetype || 'audio/mp4', ptt: false });
-    }
-    return true;
-  } finally {
-    if (tmpPath) deleteTempFile(tmpPath);
-  }
-}
-
-// Load all commands
 const commands = loadCommands();
 watchCommands((freshCommands) => {
-  // Keep the same Map instance because the handler references it throughout.
   commands.clear();
   for (const [name, command] of freshCommands) {
     commands.set(name, command);
@@ -154,43 +165,53 @@ watchCommands((freshCommands) => {
   }
 });
 
-
-// Unwrap WhatsApp containers (ephemeral, view once, etc.)
-const getMessageContent = (msg) => {
-  if (!msg || !msg.message) return null;
-
-  let m = msg.message;
-
-  // Common wrappers in modern WhatsApp
-  if (m.ephemeralMessage) m = m.ephemeralMessage.message;
-  // rc13: viewOnceMessageV2Extension is the newest viewonce wrapper — unwrap before V2/V1
-  if (m.viewOnceMessageV2Extension) m = m.viewOnceMessageV2Extension.message;
-  if (m.viewOnceMessageV2) m = m.viewOnceMessageV2.message;
-  if (m.viewOnceMessage) m = m.viewOnceMessage.message;
-  if (m.documentWithCaptionMessage) m = m.documentWithCaptionMessage.message;
-
-  // You can add more wrappers if needed later
-  return m;
+const unwrapMessageContent = (message) => {
+  let current = message;
+  const wrappers = [
+    'ephemeralMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'documentWithCaptionMessage',
+  ];
+  for (let depth = 0; current && depth < 8; depth++) {
+    const wrapper = wrappers.find(key => current[key]?.message);
+    if (!wrapper) break;
+    current = current[wrapper].message;
+  }
+  return current || null;
 };
 
-// Cached group metadata getter with rate limit handling (for non-admin checks)
+const getMessageContent = (msg) => {
+  if (!msg || !msg.message) return null;
+  return unwrapMessageContent(msg.message);
+};
+
+const getQuotedMessageText = (content) => {
+  const context = content?.extendedTextMessage?.contextInfo ||
+    content?.imageMessage?.contextInfo ||
+    content?.videoMessage?.contextInfo ||
+    content?.audioMessage?.contextInfo ||
+    content?.documentMessage?.contextInfo ||
+    content?.stickerMessage?.contextInfo ||
+    content?.messageContextInfo;
+  const quoted = unwrapMessageContent(context?.quotedMessage);
+  return quoted?.conversation || quoted?.extendedTextMessage?.text || quoted?.imageMessage?.caption || '';
+};
+
 const getCachedGroupMetadata = async (sock, groupId) => {
   try {
-    // Validate group JID before attempting to fetch
     if (!groupId || !groupId.endsWith('@g.us')) {
       return null;
     }
 
-    // Check cache first
     const cached = groupMetadataCache.get(groupId);
     if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
-      return cached.data; // Return cached data (even if null for forbidden groups)
+      return cached.data;
     }
 
-    // Fetch from API
     const metadata = await sock.groupMetadata(groupId);
 
-    // Cache it
     groupMetadataCache.set(groupId, {
       data: metadata,
       timestamp: Date.now()
@@ -198,7 +219,6 @@ const getCachedGroupMetadata = async (sock, groupId) => {
 
     return metadata;
   } catch (error) {
-    // Handle forbidden (403) errors - cache null to prevent retry storms
     if (error.message && (
       error.message.includes('forbidden') ||
       error.message.includes('403') ||
@@ -206,15 +226,13 @@ const getCachedGroupMetadata = async (sock, groupId) => {
       error.output?.statusCode === 403 ||
       error.data === 403
     )) {
-      // Cache null for forbidden groups to prevent repeated attempts
       groupMetadataCache.set(groupId, {
         data: null,
         timestamp: Date.now()
       });
-      return null; // Silently return null for forbidden groups
+      return null;
     }
 
-    // Handle rate limit errors
     if (error.message && error.message.includes('rate-overlimit')) {
       const cached = groupMetadataCache.get(groupId);
       if (cached) {
@@ -223,24 +241,19 @@ const getCachedGroupMetadata = async (sock, groupId) => {
       return null;
     }
 
-    // For other errors, try cached data as fallback
     const cached = groupMetadataCache.get(groupId);
     if (cached) {
       return cached.data;
     }
 
-    // Return null instead of throwing to prevent crashes
     return null;
   }
 };
 
-// Live group metadata getter (always fresh, no cache) - for admin checks
 const getLiveGroupMetadata = async (sock, groupId) => {
   try {
-    // Always fetch fresh metadata, bypass cache
     const metadata = await sock.groupMetadata(groupId);
 
-    // Update cache for other features (antilink, welcome, etc.)
     groupMetadataCache.set(groupId, {
       data: metadata,
       timestamp: Date.now()
@@ -248,7 +261,6 @@ const getLiveGroupMetadata = async (sock, groupId) => {
 
     return metadata;
   } catch (error) {
-    // On error, try cached data as fallback
     const cached = groupMetadataCache.get(groupId);
     if (cached) {
       return cached.data;
@@ -257,35 +269,18 @@ const getLiveGroupMetadata = async (sock, groupId) => {
   }
 };
 
-// Alias for backward compatibility (non-admin features use cached)
 const getGroupMetadata = getCachedGroupMetadata;
 
-// Helper functions
 const isOwner = (sender) => {
   if (!sender) return false;
 
-  // SQLite is the only source of truth for ownership.
-  //
-  // There is deliberately no fallback to database.getOwners(). Users cannot
-  // edit config.js — the public loader re-extracts it from the published
-  // build on every boot — so that field always holds the numbers shipped by
-  // the Teddy team. Falling back to it would hand those numbers owner rights
-  // on every deployment, which is precisely what moving owners into the
-  // database is meant to stop.
-  //
-  // A fresh install therefore has no owner at all. That is safe: the account
-  // the bot is paired to is recognised through msg.key.fromMe at the command
-  // gate, so it can always claim ownership with .setownernumber.
   const owners = database.getOwners();
   if (!owners.length) return false;
 
-  // Extract the raw phone/user number from sender (strips :device and @server)
   const rawNum = sender.split('@')[0].split(':')[0];
 
-  // Fast path: direct number match (catches normal and device-scoped JIDs)
   if (owners.some(o => String(o).replace(/\D/g, '') === rawNum)) return true;
 
-  // LID-aware path: resolve LID JIDs to phone numbers via session mapping files
   try {
     const normalizedSender = normalizeJidWithLid(sender);
     const senderNumber = normalizeJid(normalizedSender);
@@ -299,46 +294,73 @@ const isOwner = (sender) => {
   return false;
 };
 
-const isSudo = (sender) => {
-  if (!sender) return false;
-  // Normalize: strip @domain and :deviceId so "1234:7@s.whatsapp.net" → "1234"
-  const number = sender.split('@')[0].split(':')[0];
-  return database.isModerator(number);
+/**
+ * Should an anti-* check skip this actor?
+ *
+ * Anti features exist to catch OTHER people. The owner editing their own typo
+ * or deleting their own message must not be reported back to themselves, and
+ * the bot's own outgoing messages must never trip a filter.
+ *
+ * `fromMe` covers anything sent from the linked account. `isOwner` covers the
+ * owner acting from a second device or from a group where the sender field is
+ * an LID that resolves to an owner number.
+ */
+const isOwnerActor = (sender, fromMe = false) => {
+  if (fromMe) return true;
+  try {
+    return isOwner(sender);
+  } catch (_) {
+    return false;
+  }
 };
 
-// Alias for backward compat
+const isSudo = (sender) => {
+  if (!sender) return false;
+  const value = String(sender);
+  const number = value.split('@')[0].split(':')[0];
+  if (database.isModerator(number)) return true;
+
+  try {
+    const { isLidJid, getLidMappingValue, jidUser } = require('./utils/jidHelper');
+    if (isLidJid(value)) {
+      const lid = jidUser(value);
+      return !!lid && database.isModerator(`lid:${lid}`);
+    }
+
+    // If this message is addressed by phone but the sudo record was created
+    // while the phone was hidden, match its known PN ↔ LID mapping as well.
+    const lid = getLidMappingValue(number, 'pnToLid');
+    if (lid && database.isModerator(`lid:${lid}`)) return true;
+  } catch (_) {}
+
+  return false;
+};
+
 const isMod = isSudo;
 
-// LID mapping cache
 const lidMappingCache = new Map();
 
-// Periodically evict old groupMetadataCache entries (every 10 minutes)
 setInterval(() => {
   const now = Date.now();
   for (const [key, val] of groupMetadataCache) {
     if (now - val.timestamp > 10 * 60 * 1000) groupMetadataCache.delete(key);
   }
-  // Clear lid mapping cache completely every 10 minutes to prevent unbounded growth
   lidMappingCache.clear();
 }, 10 * 60 * 1000);
 
-// Helper to normalize JID to just the number part
 const normalizeJid = (jid) => {
   if (!jid) return null;
   if (typeof jid !== 'string') return null;
 
-  // Remove device ID if present (e.g., "1234567890:0@s.whatsapp.net" -> "1234567890")
   if (jid.includes(':')) {
     return jid.split(':')[0];
   }
-  // Remove domain if present (e.g., "1234567890@s.whatsapp.net" -> "1234567890")
   if (jid.includes('@')) {
     return jid.split('@')[0];
   }
   return jid;
 };
 
-// Read LID mappings from SQLite rather than session mapping files.
 const getLidMappingValue = (user, direction) => {
   if (!user) return null;
 
@@ -351,7 +373,6 @@ const getLidMappingValue = (user, direction) => {
     lidMappingCache.set(cacheKey, value);
     return value;
   } catch (_) {
-    // Do not cache a database-startup error as a permanent missing mapping.
     return null;
   }
 };
@@ -390,7 +411,6 @@ function rememberParticipantLidMap(participant) {
   if (lid && pn) rememberLidPair(lid, pn);
 }
 
-// Normalize JID handling LID conversion
 const normalizeJidWithLid = (jid) => {
   if (!jid) return jid;
 
@@ -428,7 +448,6 @@ const normalizeJidWithLid = (jid) => {
   }
 };
 
-// Build comparable JID variants (PN + LID) for matching
 const buildComparableIds = (jid) => {
   if (!jid) return [];
 
@@ -466,7 +485,6 @@ const buildComparableIds = (jid) => {
   }
 };
 
-// Find participant by either PN JID or LID JID
 const findParticipant = (participants = [], userIds) => {
   const targets = (Array.isArray(userIds) ? userIds : [userIds])
     .filter(Boolean)
@@ -493,12 +511,10 @@ const findParticipant = (participants = [], userIds) => {
 const isAdmin = async (sock, participant, groupId, groupMetadata = null) => {
   if (!participant) return false;
 
-  // Early return for non-group JIDs (DMs) - prevents slow sock.groupMetadata() call
   if (!groupId || !groupId.endsWith('@g.us')) {
     return false;
   }
 
-  // Always fetch live metadata for admin checks
   let liveMetadata = groupMetadata;
   if (!liveMetadata || !liveMetadata.participants) {
     if (groupId) {
@@ -510,7 +526,6 @@ const isAdmin = async (sock, participant, groupId, groupMetadata = null) => {
 
   if (!liveMetadata || !liveMetadata.participants) return false;
 
-  // Use findParticipant to handle LID matching
   const foundParticipant = findParticipant(liveMetadata.participants, participant);
   if (!foundParticipant) return false;
 
@@ -521,7 +536,6 @@ const isBotAdmin = async (sock, groupId, groupMetadata = null) => {
   if (!sock.user || !groupId) return false;
   if (!groupId.endsWith('@g.us')) return false;
 
-  // Return from cache if still fresh — avoids a live network call every message
   const cached = botAdminCache.get(groupId);
   if (cached && Date.now() - cached.ts < BOT_ADMIN_TTL) return cached.isAdmin;
 
@@ -539,7 +553,6 @@ const isBotAdmin = async (sock, groupId, groupMetadata = null) => {
     const participant = findParticipant(liveMetadata.participants, botJids);
     const isAdmin = !!(participant && (participant.admin === 'admin' || participant.admin === 'superadmin'));
 
-    // Store result so the next ~2 minutes of messages skip the API call
     botAdminCache.set(groupId, { isAdmin, ts: Date.now() });
     return isAdmin;
   } catch {
@@ -588,7 +601,6 @@ function extractButtonId(content, msg) {
   return null;
 }
 
-// System JID filter - checks if JID is from broadcast/status/newsletter
 const isSystemJid = (jid) => {
   if (!jid) return true;
   return jid.includes('@broadcast') ||
@@ -597,16 +609,26 @@ const isSystemJid = (jid) => {
          jid.includes('@newsletter.');
 };
 
-// Main message handler
 const handleMessage = async (sock, msg) => {
   try {
-    // Debug logging to see all messages
-    // Debug log removed
-
     if (!msg.message) return;
+    // WhatsApp echoes bot replies through messages.upsert. Ignore ordinary
+    // echoes, but still accept an explicit command typed by the owner from the
+    // linked account. This prevents 429 feedback loops without breaking owner
+    // commands sent from the bot's own WhatsApp account.
+    const allowAllSelfMessages = /^(1|true|yes|on)$/i.test(
+      String(process.env.TEDDY_ALLOW_SELF_COMMANDS || '')
+    );
+    if (msg.key?.fromMe && !allowAllSelfMessages && !isExplicitSelfCommand(msg)) return;
 
+    // DM-only personal sticker collector. Never block the regular message path.
+    try {
+      const autoPack = commands.get('autopacksticker');
+      if (autoPack?.captureIncomingSticker) await autoPack.captureIncomingSticker(sock, msg);
+    } catch (error) {
+      console.error('[autopacksticker] capture:', error.message);
+    }
 
-    // Store message for antidelete and antiedit
     try {
       const antidelete = commands.get('antidelete');
       if (antidelete?.storeMessage) antidelete.storeMessage(msg);
@@ -616,103 +638,108 @@ const handleMessage = async (sock, msg) => {
       if (antiedit?.storeMessage) antiedit.storeMessage(msg);
     } catch (_) {}
 
-    // Cache view-once messages so emoji reactions can look them up later
     try { cacheViewOnceMsg(msg); } catch (_) {}
 
-    // ── Emoji reaction → reveal view-once to DM ──────────────────────────────
-    // When the bot owner (either the bot's own linked account reacting, i.e.
-    // fromMe, or a configured sudo/owner number) reacts with any emoji to a
-    // view-once message, the bot sends the media to sock.user.id's own chat.
     if (msg.message?.reactionMessage) {
       try {
         const _rxn = msg.message.reactionMessage;
-        // When the reaction comes from the bot's own linked account (fromMe),
-        // key.participant is empty/unreliable — fall back to our own JID so
-        // isOwner/isSudo checks (and logging) still have something sane to use.
         const _rxSender = msg.key.fromMe
           ? getSelfJid(sock)
           : (msg.key.participant || msg.key.remoteJid);
         const _rxFrom = msg.key.remoteJid;
-        // Trigger for the bot's own account (fromMe) OR owner/sudo users
-        if (_rxn.text && (msg.key.fromMe || isOwner(_rxSender) || isSudo(_rxSender))) {
-          const _origId = _rxn.key?.id;
-          const _cached = _origId ? voCache.get(_origId) : null;
+        if (_rxn.text && isOwner(_rxSender)) {
+          const _reactionKey = _rxn.key || {};
+          const _origId = _reactionKey.id;
+          const _chatIds = [...new Set([
+            _reactionKey.remoteJid,
+            _reactionKey.remoteJidAlt,
+            _rxFrom,
+          ].filter(value => typeof value === 'string' && value))];
+          const _cached = findCachedViewOnceEntry(voCache, _chatIds, _origId);
           if (_cached) {
-            const _selfJid = getSelfJid(sock);
-            const _ok = await revealVoToDM(sock, _cached, _selfJid);
-            if (_ok) {
-              // React ✅ on the original reaction message to confirm
-              await sock.sendMessage(_rxFrom, { react: { text: '✅', key: msg.key } });
-            }
+            await revealViewOnce(sock, msg, {
+              from: _rxFrom,
+              ownerJid: _rxSender,
+              originalMessage: _cached.msg,
+            });
           }
         }
       } catch (_rxErr) { console.error('[VO React]', _rxErr.message); }
-      return; // reactions don't need further command processing
+      return;
     }
-    // ─────────────────────────────────────────────────────────────────────────
 
-    // rc13 LID DMs: remoteJid is a @lid JID — resolve to phone JID so all
-    // sock.sendMessage(from, ...) calls reach the user instead of silently failing.
     const _rawFrom = msg.key.remoteJid;
     const from = (!_rawFrom.endsWith('@g.us') && _rawFrom.endsWith('@lid') && msg.key.remoteJidAlt)
       ? msg.key.remoteJidAlt
       : _rawFrom;
 
-    // Status updates are filtered from normal command processing, but the
-    // auto-download-status command needs to see them first. Its SQLite
-    // status_downloads guard makes this safe alongside index.js's status hook.
-    if (_rawFrom === 'status@broadcast') {
-      try {
-        const statusCommand = commands.get('autodownloadstatus');
-        if (statusCommand?.handleAutoDownloadStatus) {
-          await statusCommand.handleAutoDownloadStatus(sock, msg.key, msg.message);
-        }
-      } catch (error) {
-        console.error('[AutoDL-Status hook]', error.message);
-      }
+    if (isSystemJid(_rawFrom)) {
       return;
     }
 
-    // System message filter - ignore broadcast/status/newsletter messages
-    if (isSystemJid(_rawFrom)) {
-      return; // Silently ignore system messages
-    }
-
-    // Unwrap containers first
     const content = getMessageContent(msg);
-    // Note: We don't return early if content is null because forwarded status messages might not have content
 
-    // Still check for actual message content for regular processing
     let actualMessageTypes = [];
     if (content) {
       const allKeys = Object.keys(content);
-      // Filter out protocol/system messages and find actual message content
       const protocolMessages = ['protocolMessage', 'senderKeyDistributionMessage', 'messageContextInfo'];
       actualMessageTypes = allKeys.filter(key => !protocolMessages.includes(key));
     }
 
-    // We'll check for empty content later after we've processed group messages
-
-    // Use the first actual message type (conversation, extendedTextMessage, etc.)
     const messageType = actualMessageTypes[0];
 
-    // Derive sender JID.
-    // rc13 LID change: for @lid-based DMs remoteJid is a LID JID and remoteJidAlt
-    // carries the phone-number JID.  Use the alt immediately so isOwner / command
-    // checks get a real phone number without waiting for an async lookup.
     const _rawSender = msg.key.fromMe
       ? getSelfJid(sock)
       : msg.key.participant || msg.key.remoteJid;
     const _isGroupJid = from.endsWith('@g.us');
     const sender = (!_isGroupJid && isLidJid(_rawSender) && msg.key.remoteJidAlt)
-      ? msg.key.remoteJidAlt   // phone JID available directly — skip async LID lookup
+      ? msg.key.remoteJidAlt
       : _rawSender;
     if (!_isGroupJid && isLidJid(_rawSender) && msg.key.remoteJidAlt) {
       rememberLidPair(_rawSender, msg.key.remoteJidAlt);
     }
     const isGroup = _isGroupJid;
 
-    // ── Presence on ANY incoming message (DM or group, never bot's own) ──────
+    const stickerTrigger = isStickerTrigger(content || {});
+    const emojiTrigger = isSingleEmojiTrigger(
+      content?.extendedTextMessage?.text || content?.conversation || ''
+    );
+    if ((stickerTrigger || emojiTrigger) && !(msg.key.fromMe || isOwner(sender))) return;
+
+    if (getAutoViewOnceEnabled() && isViewOnceMessage(msg.message)) {
+      const deliveryMode = getDeliveryMode();
+      const ownerNumber = database.getOwners()?.[0];
+      const ownerJid = ownerNumber ? `${String(ownerNumber).replace(/\D/g, '')}@s.whatsapp.net` : '';
+      if (deliveryMode === 'private' && !ownerJid) {
+        console.warn('[autovv] Cannot deliver privately because no owner number is configured.');
+        return;
+      }
+      try {
+        const result = await revealViewOnce(sock, msg, {
+          from,
+          ownerJid,
+          deliveryMode,
+          originalMessage: msg,
+          suppressReaction: true,
+        });
+        if (result?.status === 'failed') {
+          console.error('[autovv] Could not deliver view-once media:', result.error || 'unknown error');
+        }
+      } catch (error) {
+        console.error('[autovv] Auto view-once failed:', error.message || error);
+      }
+      return;
+    }
+
+    try {
+      const saveStatusCommand = commands.get('savestatus');
+      if (saveStatusCommand?.handleStatusReply && await saveStatusCommand.handleStatusReply(sock, msg)) {
+        return;
+      }
+    } catch (error) {
+      console.error('[SaveStatus trigger]', error.message || error);
+    }
+
     if (!msg.key.fromMe) {
       try {
         const { getModeFor } = require('./utils/presenceSettings');
@@ -729,41 +756,34 @@ const handleMessage = async (sock, msg) => {
         }
       } catch (_pErr) {}
     }
-    // ─────────────────────────────────────────────────────────────────────────
 
-    // Fetch group metadata immediately if it's a group
     const groupMetadata = isGroup ? await getGroupMetadata(sock, from) : null;
 
-    // ── Muted-user enforcement: silently delete their messages ────────────────
     if (isGroup && !msg.key.fromMe && sender) {
       try {
         if (database.isUserMuted(from, sender)) {
-          await sock.sendMessage(from, { delete: msg.key });
-          return; // stop all further processing
+          await sendBotMessage(sock, from, { delete: msg.key });
+          return;
         }
       } catch (_muteErr) {}
     }
 
-    // ── AntiAll master gate — deliberately FIRST ──────────────────────────────
-    // Runs before every hook, reveal and dispatch so no early-return path can
-    // bypass it (view-once media used to slip past when a later hook returned
-    // first). While .antiall master is on, EVERY message from a non-admin and
-    // non-owner member is deleted — ".antiall master off" keeps only the
-    // individual protections.
     if (isGroup && !msg.key.fromMe && database.isAntiAllEnabled(from)) {
       const _senderIsAdmin = await isAdmin(sock, sender, from, groupMetadata);
       if (!_senderIsAdmin && !isOwner(sender)) {
         if (await isBotAdmin(sock, from, groupMetadata)) {
-          await sock.sendMessage(from, { delete: msg.key });
+          await sendBotMessage(sock, from, { delete: msg.key });
           return;
         }
       }
     }
 
-    // Anti-* protection — run ALL checks in parallel so they don't queue behind each other
-    if (isGroup) {
+    // Every anti-* handler fires from this block. The owner is exempt from all
+    // of them: several (antispam, antiforward, antibadword, antibug,
+    // antigroupstatus, antigroupmention) have no guard of their own, so the
+    // gate has to be here rather than in each file.
+    if (isGroup && !isOwnerActor(sender, msg.key.fromMe)) {
       const antispam       = commands.get('antispam');
-      const antiviewonce   = commands.get('antiviewonce');
       const antibot        = commands.get('antibot');
       const antiforward    = commands.get('antiforward');
       const antitagadmins  = commands.get('antitagadmins');
@@ -773,32 +793,25 @@ const handleMessage = async (sock, msg) => {
         handleAntiMedia(sock, msg, groupMetadata),
         handleAntilink(sock, msg, groupMetadata, from, sender),
         antispam?.handleAntispam         ? antispam.handleAntispam(sock, msg, groupMetadata)         : Promise.resolve(),
-        antiviewonce?.handleAntiviewonce ? antiviewonce.handleAntiviewonce(sock, msg)                : Promise.resolve(),
         antibot?.handleMessage           ? antibot.handleMessage(sock, msg, groupMetadata)           : Promise.resolve(),
         antiforward?.handleAntiforward   ? antiforward.handleAntiforward(sock, msg, groupMetadata)   : Promise.resolve(),
         antitagadmins?.handleMessage     ? antitagadmins.handleMessage(sock, msg, groupMetadata, sender, from, isOwner(sender)) : Promise.resolve(),
         handleAntibadword(sock, msg, groupMetadata),
         handleAntibug(sock, msg, groupMetadata, isGroup, sender, from),
       ]);
-    } else {
-      // DMs — still need AntiBug protection
+    } else if (!isOwnerActor(sender, msg.key.fromMe)) {
       try { await handleAntibug(sock, msg, null, false, sender, from); } catch (_) {}
     }
 
-    // Track group message statistics
     if (isGroup) {
       addMessage(from, sender);
     }
 
-    // Return early for non-group messages with no recognizable content
     if (!content || actualMessageTypes.length === 0) return;
 
-    // Button / native-flow response. gifted-btns and current WhatsApp send
-    // interactiveResponseMessage.paramsJson, not the old buttonsResponseMessage.
     const buttonId = extractButtonId(content, msg);
     if (buttonId) {
 
-      // Helper to build the standard extra object for command execution
       const makeExtra = async () => ({
         from,
         sender,
@@ -811,29 +824,26 @@ const handleMessage = async (sock, msg) => {
         isSudo: isMod(sender),
         prefix: database.getBotSetting('prefix') || '.',
         command: '',
-        reply: (text) => sock.sendMessage(from, { text }, { quoted: msg }),
-        react: (emoji) => sock.sendMessage(from, { react: { text: emoji, key: msg.key } })
+        reply: createExtraReply(sock, from, msg),
+        react: (emoji) => sendBotMessage(sock, from, { react: { text: emoji, key: msg.key } })
       });
 
-      // Handle button clicks by routing to commands
       if (buttonId === 'btn_menu') {
         const extra = await makeExtra();
         const menuCmd = commands.get('menu');
         if (menuCmd) await menuCmd.execute(sock, msg, [], extra);
         return;
 
-      // ── Named menu buttons (non-prefixed IDs) ─────────────────────────────
       } else if (buttonId === 'menu_repo') {
-        const repoUrl = database.SOCIAL?.github || 'https://github.com/Vinpink2/Teddy-Ultra';
-        await sock.sendMessage(from, { text: `💻 *Bot Repository*\n${repoUrl}` }, { quoted: msg });
+        const repoUrl = database.SOCIAL?.github || 'https://github.com/Teddyxmd/TEDDY-XMD';
+        await sendBotMessage(sock, from, { text: `💻 *Bot Repository*\n${repoUrl}` }, { quoted: msg });
         return;
 
       } else if (buttonId === 'menu_yt') {
-        const ytUrl = database.SOCIAL?.youtube || 'http://youtube.com/@suprem_e_lord';
-        await sock.sendMessage(from, { text: `📺 *YouTube Channel*\n${ytUrl}` }, { quoted: msg });
+        const ytUrl = database.SOCIAL?.youtube || 'http://youtube.com/@Teddy';
+        await sendBotMessage(sock, from, { text: `📺 *YouTube Channel*\n${ytUrl}` }, { quoted: msg });
         return;
 
-      // ── Ping / uptime — execute directly ──────────────────────────────────
       } else if (buttonId === 'btn_ping') {
         const extra = await makeExtra();
         const pingCmd = commands.get('ping');
@@ -847,7 +857,6 @@ const handleMessage = async (sock, msg) => {
         return;
       }
 
-      // ── Generic fallback: buttonId starts with the bot prefix → run as command
       const cfgPrefix = database.getBotSetting('prefix') || '.';
       let routedId = String(buttonId).replace(/_(\d{8,})$/, '');
       if (routedId && routedId.startsWith(cfgPrefix)) {
@@ -862,26 +871,24 @@ const handleMessage = async (sock, msg) => {
           extra.isOwner = msg.key.fromMe || extra.isOwner;
           extra.isSudo = extra.isOwner || extra.isSudo;
           extra.isMod = extra.isSudo;
-          // Disabled-command gate (button route) — owner/sudo are never blocked
           if (!extra.isOwner && !extra.isSudo && commandToggle.isDisabled(dynCmd.name)) {
-            await sock.sendMessage(from, { text: `🚫 The command *${dynCmd.name}* is currently disabled.` }, { quoted: msg });
+            await sendBotMessage(sock, from, { text: `🚫 The command *${dynCmd.name}* is currently disabled.` }, { quoted: msg });
             return;
           }
           if (dynCmd.ownerOnly && !extra.isOwner && !extra.isSudo) {
-            await sock.sendMessage(from, { text: database.MESSAGES.ownerOnly }, { quoted: msg });
+            await sendBotMessage(sock, from, { text: database.MESSAGES.ownerOnly }, { quoted: msg });
             return;
           }
           if (dynCmd.adminOnly && !extra.isAdmin && !extra.isOwner) {
-            await sock.sendMessage(from, { text: database.MESSAGES.adminOnly }, { quoted: msg });
+            await sendBotMessage(sock, from, { text: database.MESSAGES.adminOnly }, { quoted: msg });
             return;
           }
-          await dynCmd.execute(sock, msg, cmdArgs, extra);
+          await database.runWithCommonFooterCommand(dynCmd.name, () => dynCmd.execute(sock, msg, cmdArgs, extra));
         }
         return;
       }
     }
 
-    // Get message body from unwrapped content
     let body = '';
     if (content.conversation) {
       body = content.conversation;
@@ -895,13 +902,9 @@ const handleMessage = async (sock, msg) => {
 
     body = (body || '').trim();
 
-    // AntiAll is a SQLite-backed group master toggle. It blocks messages from
-    // non-admin/non-owner members before command dispatch.
     if (isGroup) {
       const groupSettings = database.getGroupSettings(from);
-      // (AntiAll master gate moved to the top of the pipeline — nothing may bypass it.)
 
-      // Anti-tag protection (check BEFORE text check, as tagall can have no text)
       if (groupSettings.antitag && !msg.key.fromMe) {
         const ctx = content.extendedTextMessage?.contextInfo;
         const mentionedJids = ctx?.mentionedJid || [];
@@ -942,8 +945,8 @@ const handleMessage = async (sock, msg) => {
 
                 if (action === 'delete') {
                   try {
-                    await sock.sendMessage(from, { delete: msg.key });
-                    await sock.sendMessage(from, {
+                    await sendBotMessage(sock, from, { delete: msg.key });
+                    await sendBotMessage(sock, from, {
                       text: '⚠️ *Tagall Detected!*',
                       mentions: [sender]
                     }, { quoted: msg });
@@ -952,7 +955,7 @@ const handleMessage = async (sock, msg) => {
                   }
                 } else if (action === 'kick') {
                   try {
-                    await sock.sendMessage(from, { delete: msg.key });
+                    await sendBotMessage(sock, from, { delete: msg.key });
                   } catch (e) {
                     console.error('Failed to delete tagall message:', e);
                   }
@@ -965,7 +968,7 @@ const handleMessage = async (sock, msg) => {
                       console.error('Failed to kick for antitag:', e);
                     }
                     const usernames = [`@${sender.split('@')[0]}`];
-                    await sock.sendMessage(from, {
+                    await sendBotMessage(sock, from, {
                       text: `🚫 *Antitag Detected!*\n\n${usernames.join(', ')} has been kicked for tagging all members.`,
                       mentions: [sender],
                     }, { quoted: msg });
@@ -981,51 +984,44 @@ const handleMessage = async (sock, msg) => {
       }
     }
 
-    // AutoSticker feature - convert images/videos to stickers automatically
-    if (isGroup) { // Process all messages in groups (including bot's own messages)
+    if (isGroup) {
       const groupSettings = database.getGroupSettings(from);
       if (groupSettings.autosticker) {
         const mediaMessage = content?.imageMessage || content?.videoMessage;
 
-        // Only process if it's an image or video (not documents)
         if (mediaMessage) {
-          // Skip if message has a command prefix (let command handle it)
           if (!body.startsWith(database.getBotSetting('prefix'))) {
             try {
-              // Import sticker command logic
               const stickerCmd = commands.get('sticker');
               if (stickerCmd) {
-                // Execute sticker conversion silently
                 await stickerCmd.execute(sock, msg, [], {
                   from,
                   sender,
+                  silent: true,
                   isGroup,
                   groupMetadata,
                   isOwner: isOwner(sender),
                   isAdmin: await isAdmin(sock, sender, from, groupMetadata),
                   isBotAdmin: await isBotAdmin(sock, from, groupMetadata),
                   isMod: isMod(sender),
-                  reply: (text) => sock.sendMessage(from, { text }, { quoted: msg }),
-                  react: (emoji) => sock.sendMessage(from, { react: { text: emoji, key: msg.key } })
+                  reply: createExtraReply(sock, from, msg),
+                  react: (emoji) => sendBotMessage(sock, from, { react: { text: emoji, key: msg.key } })
                 });
-                return; // Don't process as command after auto-converting
+                return;
               }
-            } catch (error) {
-              console.error('[AutoSticker Error]:', error);
-              // Continue to normal processing if autosticker fails
+                } catch (error) {
+              console.error('[AutoSticker]', error?.message || error);
             }
           }
         }
       }
     }
 
-     // Check for active bomb games (before prefix check)
     try {
       const bombModule = require('./commands/fun/bomb');
       if (bombModule.gameState && bombModule.gameState.has(sender)) {
         const bombCommand = commands.get('bomb');
         if (bombCommand && bombCommand.execute) {
-          // User has active game, process input
           await bombCommand.execute(sock, msg, [], {
             from,
             sender,
@@ -1035,21 +1031,17 @@ const handleMessage = async (sock, msg) => {
             isAdmin: await isAdmin(sock, sender, from, groupMetadata),
             isBotAdmin: await isBotAdmin(sock, from, groupMetadata),
             isMod: isMod(sender),
-            reply: (text) => sock.sendMessage(from, { text }, { quoted: msg }),
-            react: (emoji) => sock.sendMessage(from, { react: { text: emoji, key: msg.key } })
+            reply: createExtraReply(sock, from, msg),
+            react: (emoji) => sendBotMessage(sock, from, { react: { text: emoji, key: msg.key } })
           });
-          return; // Don't process as command
+          return;
         }
       }
-    } catch (e) {
-      // Silently ignore if bomb command doesn't exist or has errors
-    }
+    } catch (e) {}
 
-    // Check for active tictactoe games (before prefix check)
     try {
       const tictactoeModule = require('./commands/fun/tictactoe');
       if (tictactoeModule.handleTicTacToeMove) {
-        // Check if user is in an active game
         const isInGame = Object.values(tictactoeModule.games || {}).some(room =>
           room.id.startsWith('tictactoe') &&
           [room.game.playerX, room.game.playerO].includes(sender) &&
@@ -1057,7 +1049,6 @@ const handleMessage = async (sock, msg) => {
         );
 
         if (isInGame) {
-          // User has active game, process input
           const handled = await tictactoeModule.handleTicTacToeMove(sock, msg, {
             from,
             sender,
@@ -1067,21 +1058,17 @@ const handleMessage = async (sock, msg) => {
             isAdmin: await isAdmin(sock, sender, from, groupMetadata),
             isBotAdmin: await isBotAdmin(sock, from, groupMetadata),
             isMod: isMod(sender),
-            reply: (text) => sock.sendMessage(from, { text }, { quoted: msg }),
-            react: (emoji) => sock.sendMessage(from, { react: { text: emoji, key: msg.key } })
+            reply: createExtraReply(sock, from, msg),
+            react: (emoji) => sendBotMessage(sock, from, { react: { text: emoji, key: msg.key } })
           });
-          if (handled) return; // Don't process as command if move was handled
+          if (handled) return;
         }
       }
-    } catch (e) {
-      // Silently ignore if tictactoe command doesn't exist or has errors
-    }
+    } catch (e) {}
 
-    // Check for active ttt2 games (before prefix check)
     try {
       const ttt2Module = require('./commands/fun/ttt2');
       if (ttt2Module.handleTtt2Move) {
-        // Check if user is in an active game
         const isInTtt2 = Object.values(ttt2Module.games || {}).some(room =>
           room.id.startsWith('ttt2') &&
           [room.game.playerX, room.game.playerO].includes(sender) &&
@@ -1089,7 +1076,6 @@ const handleMessage = async (sock, msg) => {
         );
 
         if (isInTtt2) {
-          // User has active game, process input
           const handledTtt2 = await ttt2Module.handleTtt2Move(sock, msg, {
             from,
             sender,
@@ -1099,121 +1085,148 @@ const handleMessage = async (sock, msg) => {
             isAdmin: await isAdmin(sock, sender, from, groupMetadata),
             isBotAdmin: await isBotAdmin(sock, sender, from, groupMetadata),
             isMod: isMod(sender),
-            reply: (text) => sock.sendMessage(from, { text }, { quoted: msg }),
-            react: (emoji) => sock.sendMessage(from, { react: { text: emoji, key: msg.key } })
+            reply: createExtraReply(sock, from, msg),
+            react: (emoji) => sendBotMessage(sock, from, { react: { text: emoji, key: msg.key } })
           });
-          if (handledTtt2) return; // Don't process as command if move was handled
+          if (handledTtt2) return;
         }
       }
-    } catch (e) {
-      // Silently ignore if ttt2 command doesn't exist or has errors
-    }
+    } catch (e) {}
 
-
-    // Fancy text style selection: reply to fancy list with just a number
     if (/^\d+$/.test(body.trim())) {
-      const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-      const quotedText = quotedMsg?.conversation || quotedMsg?.extendedTextMessage?.text || '';
-      if (quotedText.includes('Fancy Text Styles') || quotedText.includes('Fancy Styles for:')) {
-        const fancyCmd = commands.get('fancy');
-        if (fancyCmd) {
+      const quotedText = getQuotedMessageText(content);
+      const fancyCmd = commands.get('fancy');
+      const isFancySelection = typeof fancyCmd?.isFancySelectionMessage === 'function'
+        ? fancyCmd.isFancySelectionMessage(quotedText)
+        : quotedText.includes('Fancy Text Styles') || quotedText.includes('Fancy Styles for:');
+      if (isFancySelection && fancyCmd) {
           return fancyCmd.execute(sock, msg, [body.trim()], {
             from,
             sender,
-            reply: (text) => sock.sendMessage(from, { text }, { quoted: msg }),
-            react: (emoji) => sock.sendMessage(from, { react: { text: emoji, key: msg.key } }),
+            reply: createExtraReply(sock, from, msg),
+            react: (emoji) => sendBotMessage(sock, from, { react: { text: emoji, key: msg.key } }),
           });
-        }
       }
     }
 
-    // My groups: reply to group list with just a number to get group details
     if (/^\d+$/.test(body.trim())) {
-      const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-      const quotedText = quotedMsg?.conversation || quotedMsg?.extendedTextMessage?.text || '';
+      const quotedText = getQuotedMessageText(content);
       if (quotedText.includes('📋') && quotedText.includes('Group List')) {
         const mygroupsCmd = commands.get('mygroups');
         if (mygroupsCmd) {
           return mygroupsCmd.execute(sock, msg, [body.trim()], {
             from,
             sender,
+            isOwner: msg.key.fromMe || isOwner(sender),
+            isSudo: isSudo(sender),
+            isMod: isSudo(sender),
             command: 'mygroups',
             prefix: database.getBotSetting('prefix'),
-            reply: (text) => sock.sendMessage(from, { text }, { quoted: msg }),
-            react: (emoji) => sock.sendMessage(from, { react: { text: emoji, key: msg.key } }),
+            reply: createExtraReply(sock, from, msg),
+            react: (emoji) => sendBotMessage(sock, from, { react: { text: emoji, key: msg.key } }),
           });
         }
       }
     }
 
-    // ────────────────────────────────────────────────────────────────────────────
+    if (/^\d+$/.test(body.trim())) {
+      const quotedText = getQuotedMessageText(content);
+      const groupStatusCmd = commands.get('groupstatus') || commands.get('swgc');
+      if (groupStatusCmd?.isGroupSelectionMessage?.(quotedText) && groupStatusCmd.handleGroupSelectionReply) {
+        const replyIsOwner = msg.key.fromMe || isOwner(sender);
+        const replyIsSudo = isSudo(sender);
+        if (!replyIsOwner && !replyIsSudo) {
+          return sendBotMessage(sock, from, { text: database.MESSAGES.ownerOnly }, { quoted: msg });
+        }
+        return groupStatusCmd.handleGroupSelectionReply(sock, msg, body.trim(), {
+          from,
+          sender,
+          isOwner: replyIsOwner,
+          isSudo: replyIsSudo,
+          isMod: replyIsSudo,
+        });
+      }
+    }
 
-    // ── Sticker / single-emoji → auto-reveal view-once ───────────────────────────
-    // When the bot owner replies to a view-once with any sticker or a bare emoji,
-    // intercept here (before the prefix gate) and run the .vv command directly.
-    // Trigger applies for: the bot's own linked account (fromMe) OR an owner/sudo
-    // number — previously fromMe was explicitly excluded, which meant your own
-    // device could never trigger the reveal.
+    if (/^\d+$/.test(body.trim())) {
+      const quotedText = getQuotedMessageText(content);
+      if (quotedText.includes('Bot Font Styles')) {
+        const setfontCmd = commands.get('setfont');
+        if (setfontCmd) {
+          const replyIsOwner = msg.key.fromMe || isOwner(sender);
+          const replyIsSudo = isSudo(sender);
+          if (!replyIsOwner && !replyIsSudo) {
+            return sendBotMessage(sock, from, { text: database.MESSAGES.ownerOnly }, { quoted: msg });
+          }
+
+          const { applyFont } = require('./utils/text/fontConverter');
+          return setfontCmd.execute(sock, msg, [body.trim()], {
+            from,
+            sender,
+            isOwner: replyIsOwner,
+            isSudo: replyIsSudo,
+            isMod: replyIsSudo,
+            prefix: database.getBotSetting('prefix'),
+            reply: createExtraReply(sock, from, msg, applyFont),
+            react: (emoji) => sendBotMessage(sock, from, { react: { text: emoji, key: msg.key } }),
+          });
+        }
+      }
+    }
+
     {
-        const _isSticker     = !!msg.message?.stickerMessage;
-        const _rawBody       = msg.message?.extendedTextMessage?.text || msg.message?.conversation || '';
-        const _t             = _rawBody.trim();
-        const _isSingleEmoji = _t.length > 0 && _t.length <= 16 &&
-            /^\p{Emoji}/u.test(_t) && !/^[a-zA-Z0-9./#]/.test(_t);
+        const _triggerContent = content || {};
+        const _isSticker     = isStickerTrigger(_triggerContent);
+        const _rawBody       = _triggerContent.extendedTextMessage?.text || _triggerContent.conversation || '';
+        const _isSingleEmoji = isSingleEmojiTrigger(_rawBody);
 
-        if ((_isSticker || _isSingleEmoji) && (msg.key.fromMe || isOwner(sender) || isSudo(sender))) {
-            // Extract contextInfo from whichever wrapper is present
-            const _ctx =
-                msg.message?.stickerMessage?.contextInfo ||
-                msg.message?.extendedTextMessage?.contextInfo ||
-                msg.message?.imageMessage?.contextInfo ||
-                msg.message?.videoMessage?.contextInfo;
+        if ((_isSticker || _isSingleEmoji) && (msg.key.fromMe || isOwner(sender))) {
+            const _ctx = getMessageContextInfo(_triggerContent);
 
             const _quoted = _ctx?.quotedMessage;
+            const _quotedId = _ctx?.stanzaId;
+            const _cachedOriginal = _quotedId
+                ? findCachedViewOnceEntry(voCache, [
+                    _ctx?.remoteJid,
+                    _ctx?.remoteJidAlt,
+                    msg.key?.remoteJid,
+                    msg.key?.remoteJidAlt,
+                    from,
+                  ], _quotedId)
+                : null;
 
-            if (_quoted) {
-                // Check that the quoted message is actually a view-once
-                const _isVO =
-                    !!_quoted.viewOnceMessageV2Extension ||
-                    !!_quoted.viewOnceMessageV2 ||
-                    !!_quoted.viewOnceMessage ||
-                    !!_quoted?.imageMessage?.viewOnce ||
-                    !!_quoted?.videoMessage?.viewOnce ||
-                    !!_quoted?.audioMessage?.viewOnce;
-
-                if (_isVO) {
-                    try {
-                        const voCmd = commands.get('vv');
-                        if (voCmd?.execute) {
-                            await voCmd.execute(sock, msg, [], {
-                                from,
-                                sender,
-                                isOwner: true,
-                                command: 'vv',
-                                reply: (text) => sock.sendMessage(from, { text }, { quoted: msg }),
-                                react:  (emoji) => sock.sendMessage(from, { react: { text: emoji, key: msg.key } }),
-                            });
-                        }
-                    } catch (_e) {}
-                    return;
+            if (_quoted || _quotedId) {
+                // WhatsApp can omit the quoted payload from the message store.
+                // If it is still present in the trigger, pass it directly so
+                // recovery does not depend on a cache timing race.
+                const directQuotedOriginal = _quoted && _quotedId ? {
+                    key: {
+                        remoteJid: _ctx?.remoteJid || from,
+                        remoteJidAlt: _ctx?.remoteJidAlt,
+                        participant: _ctx?.participant,
+                        id: _quotedId,
+                    },
+                    message: _quoted,
+                } : null;
+                try {
+                    const result = await revealViewOnce(sock, msg, {
+                        from,
+                        ownerJid: sender,
+                        originalMessage: _cachedOriginal?.msg || directQuotedOriginal,
+                    });
+                    if (result?.status === 'failed') {
+                        console.error('[viewonce trigger] reveal failed:', result.error || 'unknown error');
+                    }
+                } catch (error) {
+                    console.error('[viewonce trigger] reveal failed:', error.message || error);
                 }
-
-                // Status replies are handled silently by savestatus.handleOutgoingStatusReply
-                // in index.js. Do not auto-react to, or send any reaction to, the status.
+                return;
             }
+            return;
         }
     }
-    // ─────────────────────────────────────────────────────────────────────────────
 
-    // Themed console message box (white/Lite theme only — no-op in dark)
-    try { require('./utils/consoleTheme').printMessage(msg, content, sock, { groupName: groupMetadata?.subject || null }) } catch (_) {}
-
-    // Prefix gate — determine whether this message even looks like a command attempt.
-    // When prefix is empty ('') every message is a potential command (intentional),
-    // but that means "command not found" below is what routes to chatbot instead
-    // of the prefix check itself.
-    
-      const _prefix = database.getBotSetting('prefix') ?? '.';
+    const _prefix = database.getBotSetting('prefix') ?? '.';
     const hasPrefix = _prefix === '' || body.startsWith(_prefix);
 
     let args = [];
@@ -1225,13 +1238,10 @@ const handleMessage = async (sock, msg) => {
         args = stripped.trim().split(/\s+/);
         commandName = (args.shift() || '').toLowerCase();
         command = commands.get(commandName);
+        const vvCommandName = String(database.getBotSetting('viewOnceCommand') || 'vv').toLowerCase();
+        if (!command && commandName === vvCommandName) command = commands.get('viewonce');
     }
 
-    // Auto-React runs after command resolution so "bot" mode reacts only to
-    // a real, registered command using the configured prefix—not merely any
-    // message that starts with punctuation. It remains before command
-    // permissions/dispatch by design, so valid command attempts can be
-    // acknowledged even when their command later denies access.
     try {
       const arSettings = getCachedArSettings();
       const sourceMatches = arSettings.mode === 'all' ||
@@ -1244,47 +1254,62 @@ const handleMessage = async (sock, msg) => {
         sourceMatches &&
         canTargetChat(arSettings.target, isGroup)
       ) {
-        const { reactions } = require('./utils/emojis');
+        const { reactions } = require('./utils/text/emojis');
         const emoji = arSettings.randomMode && Array.isArray(reactions) && reactions.length
           ? reactions[Math.floor(Math.random() * reactions.length)]
           : arSettings.fixedEmoji;
 
         if (emoji) {
-          await sock.sendMessage(from, { react: { text: emoji, key: msg.key } });
+          await sendBotMessage(sock, from, { react: { text: emoji, key: msg.key } });
         }
       }
     } catch (e) {
-      // A reaction failure must never block normal command/message handling.
       console.error('[AutoReact Error]', e.message);
     }
 
-    // No command matched — either no prefix was used, or (in empty-prefix mode)
-    // the first word just isn't a real command name. Either way, fall through
-    // to the chatbot auto-reply so plain conversation still gets a response.
-       if (!command) {
-    const hasMedia = !!(
+    if (!command) {
+      // Opt-in automatic social-video downloader. It runs only for ordinary
+      // messages without a bot command, so explicit .ytmp4/.tiktok/.facebook
+      // commands are never duplicated.
+      try {
+        const autoMedia = commands.get('automedia');
+        if (autoMedia?.handleAutoMedia) {
+          const handled = await autoMedia.handleAutoMedia(sock, msg, {
+            from,
+            sender,
+            isGroup,
+            groupMetadata,
+            isOwner: isOwner(sender),
+            isSudo: isSudo(sender),
+            prefix: _prefix,
+          });
+          if (handled) return;
+        }
+      } catch (error) {
+        console.error('[AutoMedia hook]', error.message || error);
+      }
+
+      const hasMedia = !!(
         msg.message?.imageMessage ||
         msg.message?.stickerMessage ||
         msg.message?.ephemeralMessage?.message?.imageMessage ||
         msg.message?.ephemeralMessage?.message?.stickerMessage ||
         msg.message?.viewOnceMessageV2?.message?.imageMessage ||
         msg.message?.viewOnceMessage?.message?.imageMessage
-    );
+      );
 
-    if ((body.trim() || hasMedia) && !msg.key.fromMe) {
+      if ((body.trim() || hasMedia) && !msg.key.fromMe) {
         try {
-            const chatbotCmd = commands.get('chatbot');
-            if (chatbotCmd?.handleAutoReply) {
-                await chatbotCmd.handleAutoReply(sock, msg, { from, isGroup, commands });
-            }
-        } catch (e) {
-            // Never let chatbot errors break the message handler
-        }
+          const chatbotCmd = commands.get('chatbot');
+          if (chatbotCmd?.handleAutoReply) {
+            await chatbotCmd.handleAutoReply(sock, msg, { from, isGroup, commands });
+          }
+        } catch (e) {}
+      }
+      return;
     }
-    return;
-}
-    
-       let resolvedSender = sender;
+
+    let resolvedSender = sender;
     try {
       const { jidDecode: _jidDec } = require('@whiskeysockets/baileys');
       const { getLidMappingValue } = require('./utils/jidHelper');
@@ -1294,7 +1319,6 @@ const handleMessage = async (sock, msg) => {
 
       if (isLidServer && decoded?.user) {
         if (isGroup && groupMetadata?.participants) {
-          // Group path: resolve via participant list (most authoritative for groups)
           const matched = groupMetadata.participants.find(p => {
             if (!p) return false;
             const pId  = typeof p === 'string' ? p : (p.id  || p.jid || '');
@@ -1306,41 +1330,31 @@ const handleMessage = async (sock, msg) => {
             const pn = matched.phoneNumber || matched.pn;
             if (pn) resolvedSender = pn.includes('@') ? pn : `${pn}@s.whatsapp.net`;
           }
-          // Fallback to the SQLite LID map if participant data had no phone number
           if (resolvedSender === sender) {
             const pnUser = getLidMappingValue(decoded.user, 'lidToPn');
             if (pnUser) resolvedSender = `${pnUser}@s.whatsapp.net`;
           }
         } else if (!isGroup) {
-          // DM path: use Baileys in-memory LID state first, then the persisted
-          // SQLite lid_map value. By messages.upsert, Baileys often already has
-          // the mapping from remoteJidAlt, and resolvePhone persists it.
           try {
             const { resolvePhone } = require('./utils/jidHelper');
             const pn = await resolvePhone(sock, sender);
             if (pn) resolvedSender = `${pn}@s.whatsapp.net`;
           } catch (_) {
-            // Fallback: mapping already stored in SQLite.
             const pnUser = getLidMappingValue(decoded.user, 'lidToPn');
             if (pnUser) resolvedSender = `${pnUser}@s.whatsapp.net`;
           }
         }
       }
-    } catch (_lidErr) {
-      // Never let resolution errors block command execution
-    }
-    // ─────────────────────────────────────────────────────────────────────────
+    } catch (_lidErr) {}
 
     const senderIsOwner = msg.key.fromMe || isOwner(resolvedSender);
     const senderIsSudo  = senderIsOwner || isSudo(resolvedSender);
 
-    // Bot mode check
+    if (database.getBotSetting('selfMode') && !msg.key.fromMe) return;
+
     {
       const { getMode } = require('./utils/botMode');
       const botModeVal = getMode();
-      // Self mode: only messages sent by this account (fromMe) are processed.
-      if ((botModeVal === 'self' || database.getBotSetting('selfMode')) && !msg.key.fromMe) return;
-      // Accept both the user-facing names and the old silent/groups/dms rows.
       if ((botModeVal === 'private' || botModeVal === 'silent') && !senderIsSudo) {
         return;
       }
@@ -1352,41 +1366,37 @@ const handleMessage = async (sock, msg) => {
       }
     }
 
-    // Permission checks
     if (command.ownerOnly && !senderIsOwner && !senderIsSudo) {
-      return sock.sendMessage(from, { text: database.MESSAGES.ownerOnly }, { quoted: msg });
+      return sendBotMessage(sock, from, { text: database.MESSAGES.ownerOnly }, { quoted: msg });
     }
 
     if (command.modOnly && !senderIsSudo) {
-      return sock.sendMessage(from, { text: '🔒 This command is only for moderators!' }, { quoted: msg });
+      return sendBotMessage(sock, from, { text: '🔒 This command is only for moderators!' }, { quoted: msg });
     }
 
     if (command.groupOnly && !isGroup) {
-      return sock.sendMessage(from, { text: database.MESSAGES.groupOnly }, { quoted: msg });
+      return sendBotMessage(sock, from, { text: database.MESSAGES.groupOnly }, { quoted: msg });
     }
 
     if (command.privateOnly && isGroup) {
-      return sock.sendMessage(from, { text: database.MESSAGES.privateOnly }, { quoted: msg });
+      return sendBotMessage(sock, from, { text: database.MESSAGES.privateOnly }, { quoted: msg });
     }
 
     if (command.adminOnly && !(await isAdmin(sock, sender, from, groupMetadata)) && !senderIsOwner) {
-      return sock.sendMessage(from, { text: database.MESSAGES.adminOnly }, { quoted: msg });
+      return sendBotMessage(sock, from, { text: database.MESSAGES.adminOnly }, { quoted: msg });
     }
 
     if (command.botAdminNeeded) {
       const botIsAdmin = await isBotAdmin(sock, from, groupMetadata);
       if (!botIsAdmin) {
-        return sock.sendMessage(from, { text: database.MESSAGES.botAdminNeeded }, { quoted: msg });
+        return sendBotMessage(sock, from, { text: database.MESSAGES.botAdminNeeded }, { quoted: msg });
       }
     }
 
-    // Disabled-command gate — owners/sudo are never blocked, so .enable
-    // always works even while its target command is disabled.
     if (!senderIsOwner && !senderIsSudo && commandToggle.isDisabled(command.name)) {
-      return sock.sendMessage(from, { text: `🚫 The command *${command.name}* is currently disabled.` }, { quoted: msg });
+      return sendBotMessage(sock, from, { text: `🚫 The command *${command.name}* is currently disabled.` }, { quoted: msg });
     }
 
-    // Auto presence indicators — read from database/bot-settings.json via presenceSettings
     try {
       const { getModeFor } = require('./utils/presenceSettings');
       const presenceMode = getModeFor(from);
@@ -1403,22 +1413,14 @@ const handleMessage = async (sock, msg) => {
         await new Promise(r => setTimeout(r, 800));
       }
     } catch (presenceErr) {
-      // Never let presence failure block the command
       console.error('[PRESENCE] error:', presenceErr.message);
     }
 
-    // Themed command execution log (dark = classic Ultra, light = Lite style)
-    const senderNum = sender.split('@')[0].split(':')[0];
-    require('./utils/consoleTheme').cmdLine(
-      commandName,
-      senderNum,
-      senderIsOwner ? 'OWNER' : senderIsSudo ? 'SUDO' : 'USER'
-    );
-
-    const { applyFont } = require('./utils/fontConverter');
-    await command.execute(sock, msg, args, {
+    const { applyFont } = require('./utils/text/fontConverter');
+    await database.runWithCommonFooterCommand(command.name, async () => command.execute(sock, msg, args, {
       from,
       sender,
+      ownerJid: resolvedSender,
       isGroup,
       groupMetadata,
       groupName: groupMetadata?.subject || null,
@@ -1429,28 +1431,27 @@ const handleMessage = async (sock, msg) => {
       isSudo: senderIsSudo,
       prefix: database.getBotSetting('prefix'),
       command: commandName,
-      reply: (text) => sock.sendMessage(from, { text: applyFont(formatTeddyCommandReply(text)) }, { quoted: msg }),
-      react: (emoji) => sock.sendMessage(from, { react: { text: emoji, key: msg.key } }),
+      reply: createExtraReply(sock, from, msg, applyFont, commandName),
+      react: (emoji) => sendBotMessage(sock, from, { react: { text: emoji, key: msg.key } }),
       getCommandCount: () => commands.commandCount ?? commands.size,
       getAliasCount: () => commands.aliasCount ?? 0,
+      commands,
       getActiveUsers: (groupId, limit) => getActiveUsers(groupId, limit),
       getInactiveUsers: (groupId, participants) => getInactiveUsers(groupId, participants)
-    });
+    }));
 
   } catch (error) {
     console.error('Error in message handler:', error);
 
-    // Don't send error messages for rate limit errors
     if (error.message && error.message.includes('rate-overlimit')) {
       return;
     }
 
     try {
-      await sock.sendMessage(msg.key.remoteJid, {
+      await sendBotMessage(sock, msg.key.remoteJid, {
         text: `${database.MESSAGES.error}\n\n${error.message}`
       }, { quoted: msg });
     } catch (e) {
-      // Don't log rate limit errors when sending error messages
       if (!e.message || !e.message.includes('rate-overlimit')) {
         console.error('Error sending error message:', e);
       }
@@ -1458,30 +1459,27 @@ const handleMessage = async (sock, msg) => {
   }
 };
 
-// Group participant update handler
 const handleGroupUpdate = async (sock, update) => {
   try {
     const { id, participants, action, author: actor } = update;
 
-    // Validate group JID before processing
     if (!id || !id.endsWith('@g.us')) {
       return;
     }
 
-    // ── AntiDemote / AntiPromote ────────────────────────────────────────
-    if (action === 'demote' || action === 'promote') {
+    // The owner demoting or promoting people is a deliberate admin action,
+    // not an attack. antidemote / antipromote must not fire on it.
+    if ((action === 'demote' || action === 'promote') && !isOwnerActor(actor)) {
       try {
         const antidemoteCmd  = commands.get('antidemote');
         const antipromoteCmd = commands.get('antipromote');
 
-        // Resolve actor — could be a lid JID; normalize to phone JID
         let resolvedActor = actor || null;
         if (resolvedActor) {
           try { resolvedActor = normalizeJidWithLid(resolvedActor) || resolvedActor; } catch (_) {}
         }
 
         for (const participant of participants) {
-          // Participants may be plain string JIDs or objects with phoneNumber/pn
           let pJid = typeof participant === 'string'
             ? participant
             : (participant?.phoneNumber || participant?.pn || participant?.id || participant?.jid || null);
@@ -1504,9 +1502,8 @@ const handleGroupUpdate = async (sock, update) => {
     if (!groupSettings.welcome && !groupSettings.goodbye) return;
 
     const groupMetadata = await getGroupMetadata(sock, id);
-    if (!groupMetadata) return; // Skip if metadata unavailable (forbidden or error)
+    if (!groupMetadata) return;
 
-    // Helper to extract participant JID
     const getParticipantJid = (participant) => {
       if (typeof participant === 'string') {
         return participant;
@@ -1515,7 +1512,6 @@ const handleGroupUpdate = async (sock, update) => {
         return participant.id;
       }
       if (participant && typeof participant === 'object') {
-        // Try to find JID in object
         return participant.jid || participant.participant || null;
       }
       return null;
@@ -1531,20 +1527,17 @@ const handleGroupUpdate = async (sock, update) => {
       const participantNumber = participantJid.split('@')[0];
 
       if (action === 'add') {
-        // AntiBot check on join
         try {
           const antibot = commands.get('antibot');
           if (antibot?.handleGroupJoin) await antibot.handleGroupJoin(sock, id, participantJid);
         } catch (_) {}
 
-        // AntiForeign check on join
         try {
           const antiforeign = commands.get('antiforeign');
           if (antiforeign?.handleGroupJoin) await antiforeign.handleGroupJoin(sock, id, participantJid);
         } catch (_) {}
       }
 
-      // ── Shared helpers for welcome / goodbye ──────────────────────────────
       const buildMsg = (template, vars) => {
         return (template || '')
           .replace(/@user/g, `@${vars.number}`)
@@ -1555,7 +1548,6 @@ const handleGroupUpdate = async (sock, update) => {
           .replace(/botName/g, database.getBotSetting('botName'));
       };
 
-      // Fetch profile pic as Buffer: tries member first, then group, returns null if both fail
       const fetchPpBuffer = async (memberJid, groupJid) => {
         try {
           const url = await sock.profilePictureUrl(memberJid, 'image');
@@ -1569,7 +1561,6 @@ const handleGroupUpdate = async (sock, update) => {
         } catch (_) {}
         return null;
       };
-      // ─────────────────────────────────────────────────────────────────────
 
       if (action === 'add' && groupSettings.welcome) {
         try {
@@ -1587,17 +1578,17 @@ const handleGroupUpdate = async (sock, update) => {
           const noPP = groupSettings.welcomeNoPP === true;
 
           if (noPP) {
-            await sock.sendMessage(id, { text: msgText, mentions: [participantJid] });
+            await sendBotMessage(sock, id, { text: msgText, mentions: [participantJid] }, {});
           } else {
             const ppBuffer = await fetchPpBuffer(participantJid, id);
             if (ppBuffer) {
-              await sock.sendMessage(id, {
+              await sendBotMessage(sock, id, {
                 image: ppBuffer,
                 caption: msgText,
                 mentions: [participantJid]
-              });
+              }, {});
             } else {
-              await sock.sendMessage(id, { text: msgText, mentions: [participantJid] });
+              await sendBotMessage(sock, id, { text: msgText, mentions: [participantJid] }, {});
             }
           }
         } catch (welcomeError) {
@@ -1606,7 +1597,7 @@ const handleGroupUpdate = async (sock, update) => {
             const fallback = (groupSettings.welcomeMessage || 'Welcome @user to @group! 👋')
               .replace(/@user/g, `@${participantNumber}`)
               .replace(/@group/g, groupMetadata.subject || 'the group');
-            await sock.sendMessage(id, { text: fallback, mentions: [participantJid] });
+            await sendBotMessage(sock, id, { text: fallback, mentions: [participantJid] }, {});
           } catch (_) {}
         }
       } else if (action === 'remove' && groupSettings.goodbye) {
@@ -1625,17 +1616,17 @@ const handleGroupUpdate = async (sock, update) => {
           const noPP = groupSettings.welcomeNoPP === true;
 
           if (noPP) {
-            await sock.sendMessage(id, { text: msgText, mentions: [participantJid] });
+            await sendBotMessage(sock, id, { text: msgText, mentions: [participantJid] }, {});
           } else {
             const ppBuffer = await fetchPpBuffer(participantJid, id);
             if (ppBuffer) {
-              await sock.sendMessage(id, {
+              await sendBotMessage(sock, id, {
                 image: ppBuffer,
                 caption: msgText,
                 mentions: [participantJid]
-              });
+              }, {});
             } else {
-              await sock.sendMessage(id, { text: msgText, mentions: [participantJid] });
+              await sendBotMessage(sock, id, { text: msgText, mentions: [participantJid] }, {});
             }
           }
         } catch (goodbyeError) {
@@ -1644,13 +1635,12 @@ const handleGroupUpdate = async (sock, update) => {
             const fallback = (groupSettings.goodbyeMessage || 'Goodbye @user 👋')
               .replace(/@user/g, `@${participantNumber}`)
               .replace(/@group/g, groupMetadata.subject || 'the group');
-            await sock.sendMessage(id, { text: fallback, mentions: [participantJid] });
+            await sendBotMessage(sock, id, { text: fallback, mentions: [participantJid] }, {});
           } catch (_) {}
         }
       }
     }
   } catch (error) {
-    // Silently handle forbidden errors and other group metadata errors
     if (error.message && (
       error.message.includes('forbidden') ||
       error.message.includes('403') ||
@@ -1658,17 +1648,14 @@ const handleGroupUpdate = async (sock, update) => {
       error.output?.statusCode === 403 ||
       error.data === 403
     )) {
-      // Silently skip forbidden groups
       return;
     }
-    // Only log non-forbidden errors
     if (!error.message || !error.message.includes('forbidden')) {
       console.error('Error handling group update:', error);
     }
   }
 };
 
-// Collect every text/url WhatsApp may hide a link in (previews, cards, wrappers).
 const collectAntilinkText = (msg) => {
   const parts = [];
   const push = (value) => {
@@ -1819,7 +1806,6 @@ const writeAntilinkDebug = (dump) => {
   }
 };
 
-// Antilink handler
 const handleAntilink = async (sock, msg, groupMetadata, fromHint, senderHint) => {
   try {
     if (!msg?.message || msg.key?.fromMe) return;
@@ -1886,8 +1872,6 @@ const handleAntilink = async (sock, msg, groupMetadata, fromHint, senderHint) =>
     const senderIsOwner = isOwner(sender) || isOwner(mentionJid);
     dump.senderIsAdmin = senderIsAdmin;
     dump.senderIsOwner = senderIsOwner;
-    // Group admins can post links. Bot owners are NOT skipped — otherwise a
-    // second owner number used as a regular member can never be moderated.
     if (senderIsAdmin) {
       dump.decision = 'skip: sender-admin';
       writeAntilinkDebug(dump);
@@ -1921,19 +1905,19 @@ const handleAntilink = async (sock, msg, groupMetadata, fromHint, senderHint) =>
     if (action === 'warn') {
       const count = Number(database.addWarning(from, sender, 'Sent a link')) || 0;
       const maxWarns = database.getBotSetting('maxWarnings') || 3;
-      try { await sock.sendMessage(from, { delete: deleteKey }); } catch (_) {}
+      try { await sendBotMessage(sock, from, { delete: deleteKey }); } catch (_) {}
 
       if (count >= maxWarns) {
         try {
           await sock.groupParticipantsUpdate(from, [sender], 'remove');
-          await sock.sendMessage(from, {
+          await sendBotMessage(sock, from, {
             text: `🔗 @${senderNum} has been removed.\n⚠️ Reached ${maxWarns}/${maxWarns} warnings for sending links.`,
             mentions: [mentionTarget],
           });
           database.clearWarnings(from, sender);
         } catch (e) { console.error('Failed to kick after max warns (antilink):', e); }
       } else {
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, {
           text: `🔗 @${senderNum} warned ⚠️\n\n📌 Reason: Sending links is not allowed\n⚠️ Warnings: ${count}/${maxWarns}\n\n_${maxWarns - count} more warning(s) before removal._`,
           mentions: [mentionTarget],
         });
@@ -1941,9 +1925,9 @@ const handleAntilink = async (sock, msg, groupMetadata, fromHint, senderHint) =>
 
     } else if (action === 'kick') {
       try {
-        await sock.sendMessage(from, { delete: deleteKey });
+        await sendBotMessage(sock, from, { delete: deleteKey });
         await sock.groupParticipantsUpdate(from, [sender], 'remove');
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, {
           text: `🔗 @${senderNum} has been removed for sending a link.`,
           mentions: [mentionTarget],
         });
@@ -1951,8 +1935,8 @@ const handleAntilink = async (sock, msg, groupMetadata, fromHint, senderHint) =>
 
     } else {
       try {
-        await sock.sendMessage(from, { delete: deleteKey });
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, { delete: deleteKey });
+        await sendBotMessage(sock, from, {
           text: `🔗 @${senderNum}'s message was deleted.\n📌 Reason: Links are not allowed in this group.`,
           mentions: [mentionTarget],
         });
@@ -1963,8 +1947,6 @@ const handleAntilink = async (sock, msg, groupMetadata, fromHint, senderHint) =>
   }
 };
 
-
-// Anti-bad-word handler
 const handleAntibadword = async (sock, msg, groupMetadata) => {
   try {
     const from = msg.key.remoteJid;
@@ -2003,9 +1985,9 @@ const handleAntibadword = async (sock, msg, groupMetadata) => {
 
     if (action === 'kick') {
       try {
-        await sock.sendMessage(from, { delete: msg.key });
+        await sendBotMessage(sock, from, { delete: msg.key });
         await sock.groupParticipantsUpdate(from, [sender], 'remove');
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, {
           text: `🤬 @${sender.split('@')[0]} was *kicked* for using a bad word: _${found}_`,
           mentions: [sender]
         });
@@ -2015,31 +1997,30 @@ const handleAntibadword = async (sock, msg, groupMetadata) => {
 
     } else if (action === 'delete') {
       try {
-        await sock.sendMessage(from, { delete: msg.key });
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, { delete: msg.key });
+        await sendBotMessage(sock, from, {
           text: `🤬 @${sender.split('@')[0]}, watch your language! Bad word detected: _${found}_`,
           mentions: [sender]
-        });
+        }, { quoted: msg });
       } catch (e) {
         console.error('AntiBadWord delete error:', e);
       }
 
     } else {
-      // Default: warn
       try {
-        await sock.sendMessage(from, { delete: msg.key });
+        await sendBotMessage(sock, from, { delete: msg.key });
         const warnings = database.addWarning(from, sender, `Bad word: ${found}`);
         let text = `⚠️ @${sender.split('@')[0]}, you have been *warned* for using a bad word: _${found}_\n`;
-        text += `Warnings: *${warnings.count}/${database.getBotSetting('maxWarnings')}*\n`;
+        text += `Warnings: *${warnings}/${database.getBotSetting('maxWarnings')}*\n`;
 
-        if (warnings.count >= database.getBotSetting('maxWarnings')) {
+        if (warnings >= database.getBotSetting('maxWarnings')) {
           text += `\n❌ Maximum warnings reached. You have been *removed* from the group!`;
-          await sock.sendMessage(from, { text, mentions: [sender] });
+          await sendBotMessage(sock, from, { text, mentions: [sender] }, { quoted: msg });
           await sock.groupParticipantsUpdate(from, [sender], 'remove');
           database.clearWarnings(from, sender);
         } else {
           text += `\n_Further violations may result in a kick._`;
-          await sock.sendMessage(from, { text, mentions: [sender] });
+          await sendBotMessage(sock, from, { text, mentions: [sender] }, { quoted: msg });
         }
       } catch (e) {
         console.error('AntiBadWord warn error:', e);
@@ -2050,27 +2031,21 @@ const handleAntibadword = async (sock, msg, groupMetadata) => {
   }
 };
 
-// Anti-group mention handler
 const handleAntigroupmention = async (sock, msg, groupMetadata) => {
   try {
     const from = msg.key.remoteJid;
     const groupSettings = database.getGroupSettings(from);
     if (!groupSettings.antigroupmention) return;
 
-    // ── Sender detection ──────────────────────────────────────────────────────
     let sender =
       msg.message?.groupStatusMentionMessage?.participant ||
       msg.key.participant ||
       msg.key.remoteJid;
 
-    // Normalise: strip device suffix (:X) so JID comparisons work
     if (sender && sender.includes(':')) {
       sender = sender.split(':')[0] + '@s.whatsapp.net';
     }
 
-    // ── Diagnostics: keep the latest event in SQLite telemetry ───────────────
-    // This is intentionally bounded/upserted by event type + group key, rather
-    // than writing a separate debug JSON file for every observed message.
     try {
       const contextInfo = msg.message?.extendedTextMessage?.contextInfo ||
         msg.message?.imageMessage?.contextInfo ||
@@ -2090,17 +2065,13 @@ const handleAntigroupmention = async (sock, msg, groupMetadata) => {
       });
     } catch (_) {}
 
-    // ── Detection ─────────────────────────────────────────────────────────────
     let isStatusMention = false;
 
     if (msg.message) {
-      // 1. Direct Baileys type
       if (msg.message.groupStatusMentionMessage) isStatusMention = true;
 
-      // 2. protocolMessage type 25 (ephemeral status mention)
       if (msg.message.protocolMessage?.type === 25) isStatusMention = true;
 
-      // 3. contextInfo-based checks across all message types
       const checkCtx = (ctx) => {
         if (!ctx) return false;
         if (ctx.forwardedNewsletterMessageInfo) return true;
@@ -2123,7 +2094,6 @@ const handleAntigroupmention = async (sock, msg, groupMetadata) => {
         if (checkCtx(ctx)) { isStatusMention = true; break; }
       }
 
-      // 4. Text-based fallback — WhatsApp embeds this exact phrase in the message
       const msgText =
         msg.message.conversation ||
         msg.message.extendedTextMessage?.text ||
@@ -2134,9 +2104,8 @@ const handleAntigroupmention = async (sock, msg, groupMetadata) => {
 
     if (!isStatusMention) return;
 
-    // ── Guards ────────────────────────────────────────────────────────────────
     const senderIsAdmin = sender.endsWith('@g.us')
-      ? false  // group JID is never a user admin — skip check
+      ? false
       : await isAdmin(sock, sender, from, groupMetadata);
     const senderIsOwner = isOwner(sender);
     if (senderIsAdmin || senderIsOwner) return;
@@ -2147,26 +2116,25 @@ const handleAntigroupmention = async (sock, msg, groupMetadata) => {
       return;
     }
 
-    // ── Actions ───────────────────────────────────────────────────────────────
     const action    = (groupSettings.antigroupmentionAction || 'delete').toLowerCase();
     const senderNum = sender.split('@')[0];
 
     if (action === 'warn') {
       const warnData  = database.addWarning(from, sender, 'Status mention in group');
       const maxWarns  = database.getBotSetting('maxWarnings') || 3;
-      try { await sock.sendMessage(from, { delete: msg.key }); } catch (_) {}
+      try { await sendBotMessage(sock, from, { delete: msg.key }); } catch (_) {}
 
       if (warnData.count >= maxWarns) {
         try {
           await sock.groupParticipantsUpdate(from, [sender], 'remove');
-          await sock.sendMessage(from, {
+          await sendBotMessage(sock, from, {
             text: `🛡️ @${senderNum} has been removed.\n⚠️ Reached ${maxWarns}/${maxWarns} warnings for sharing a status that mentions this group.`,
             mentions: [sender],
           });
           database.clearWarnings(from, sender);
         } catch (e) { console.error('[AGM] Kick after max warns failed:', e.message); }
       } else {
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, {
           text: `🛡️ @${senderNum} warned ⚠️\n\n📌 Reason: Shared a status that mentions this group\n⚠️ Warnings: ${warnData.count}/${maxWarns}\n\n_${maxWarns - warnData.count} more warning(s) before removal._`,
           mentions: [sender],
         });
@@ -2174,19 +2142,18 @@ const handleAntigroupmention = async (sock, msg, groupMetadata) => {
 
     } else if (action === 'kick') {
       try {
-        await sock.sendMessage(from, { delete: msg.key });
+        await sendBotMessage(sock, from, { delete: msg.key });
         await sock.groupParticipantsUpdate(from, [sender], 'remove');
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, {
           text: `🛡️ @${senderNum} has been removed for sharing a status that mentions this group.`,
           mentions: [sender],
         });
       } catch (e) { console.error('[AGM] Kick failed:', e.message); }
 
     } else {
-      // delete (default)
       try {
-        await sock.sendMessage(from, { delete: msg.key });
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, { delete: msg.key });
+        await sendBotMessage(sock, from, {
           text: `🛡️ @${senderNum}'s message was deleted.\n📌 Sharing a status that mentions this group is not allowed here.`,
           mentions: [sender],
         });
@@ -2197,7 +2164,6 @@ const handleAntigroupmention = async (sock, msg, groupMetadata) => {
     console.error('[AGM] Handler error:', error.message);
   }
 };
-
 
 const handleAntigroupstatus = async (sock, msg, groupMetadata) => {
   try {
@@ -2247,12 +2213,12 @@ const handleAntigroupstatus = async (sock, msg, groupMetadata) => {
       const warnData = database.addWarning(from, sender, 'Status mention in group');
       const maxWarns = database.getBotSetting('maxWarnings') || 3;
       try {
-        await sock.sendMessage(from, { delete: msg.key });
+        await sendBotMessage(sock, from, { delete: msg.key });
       } catch (_) {}
       if (warnData.count >= maxWarns) {
         try {
           await sock.groupParticipantsUpdate(from, [sender], 'remove');
-          await sock.sendMessage(from, {
+          await sendBotMessage(sock, from, {
             text: `🛡️ @${senderNum} has been removed.\n⚠️ Reached ${maxWarns}/${maxWarns} warnings for posting status mentions.`,
             mentions: [sender],
           });
@@ -2261,16 +2227,16 @@ const handleAntigroupstatus = async (sock, msg, groupMetadata) => {
           console.error('Failed to kick for antigroupstatus warn:', e);
         }
       } else {
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, {
           text: `🛡️ @${senderNum} warned ⚠️\n\n📌 Reason: Status mention in group\n⚠️ Warnings: ${warnData.count}/${maxWarns}\n\n_${maxWarns - warnData.count} more warning(s) before removal._`,
           mentions: [sender],
         });
       }
     } else if (action === 'kick') {
       try {
-        await sock.sendMessage(from, { delete: msg.key });
+        await sendBotMessage(sock, from, { delete: msg.key });
         await sock.groupParticipantsUpdate(from, [sender], 'remove');
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, {
           text: `🛡️ @${senderNum} has been removed for posting a status mention.`,
           mentions: [sender],
         });
@@ -2279,8 +2245,8 @@ const handleAntigroupstatus = async (sock, msg, groupMetadata) => {
       }
     } else {
       try {
-        await sock.sendMessage(from, { delete: msg.key });
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, { delete: msg.key });
+        await sendBotMessage(sock, from, {
           text: `🛡️ Status mention by @${senderNum} deleted.\n_Status mentions are not allowed in this group._`,
           mentions: [sender],
         });
@@ -2293,28 +2259,32 @@ const handleAntigroupstatus = async (sock, msg, groupMetadata) => {
   }
 };
 
-// Anti-call feature initializer
 const initializeAntiCall = (sock) => {
   sock.ev.on('messages.update', async (updates) => {
     try {
       const { WAMessageStubType } = require('@whiskeysockets/baileys');
 
-      // Handle deletions
+      // The owner's own deletions and edits are not evidence of anything.
+      // Without this, fixing a typo in your own message reports you for
+      // editing your own message. fromMe covers the linked account; the
+      // isOwner fallback covers a second device.
+      const fromOther = (item) => !isOwnerActor(item.key?.participant || item.key?.remoteJid, item.key?.fromMe);
+
       const revokeUpdates = updates.filter(
-        item => item.update?.messageStubType === WAMessageStubType.REVOKE
+        item => item.update?.messageStubType === WAMessageStubType.REVOKE && fromOther(item)
       );
       if (revokeUpdates.length) {
         const antidelete = commands.get('antidelete');
         if (antidelete?.handleDelete) await antidelete.handleDelete(sock, revokeUpdates);
 
-        // Status deletions
         const antideletestatus = commands.get('antideletestatus');
         if (antideletestatus?.handleStatusDelete) await antideletestatus.handleStatusDelete(sock, revokeUpdates);
       }
 
-      // Handle edits
       const editUpdates = updates.filter(
-        item => item.update?.message?.editedMessage || item.update?.message?.protocolMessage?.editedMessage
+        item =>
+          (item.update?.message?.editedMessage || item.update?.message?.protocolMessage?.editedMessage) &&
+          fromOther(item)
       );
       if (editUpdates.length) {
         const antiedit = commands.get('antiedit');
@@ -2323,33 +2293,70 @@ const initializeAntiCall = (sock) => {
     } catch (_) {}
   });
 
-  // Anti-call feature — decline/block incoming calls
   sock.ev.on('call', async (calls) => {
     try {
-      // Settings are read straight from SQLite below, so there is no module
-      // cache to bust. This previously did require.resolve('./config'), which
-      // throws MODULE_NOT_FOUND now that config.js is gone.
       const settings = database.getDefaultGroupSettings();
-      if (!settings.anticall) return;
-
-      const action = settings.anticallAction || 'decline';
       const callsList = Array.isArray(calls) ? calls : [calls];
       const defaultMessage = database.ANTICALL_PRESETS?.[0]?.message
         || "Sorry, I don't accept WhatsApp calls. Please send a message.";
-      const callMessage = settings.anticallMessage || defaultMessage;
 
       for (const call of callsList) {
         if (!call?.id || !call?.from) continue;
         if (call.status === 'offer') {
-          // Decline the call
-          await sock.rejectCall(call.id, call.from);
+          const groupId = [call.groupJid, call.groupId, call.chatId, call.to, call.from]
+            .find(value => typeof value === 'string' && value.endsWith('@g.us'));
+          const callerJid = [call.participant, call.caller, call.peerJid, call.from]
+            .find(value => typeof value === 'string' && !value.endsWith('@g.us'));
 
-          // The message is sent before blocking so WhatsApp can deliver it.
-          if (settings.anticallNotify !== false) {
-            await sock.sendMessage(call.from, { text: callMessage });
+          if (groupId) {
+            const groupSettings = database.getGroupSettings(groupId);
+            if (groupSettings.antigroupcall) {
+              const groupAction = groupSettings.antigroupcallAction || 'decline';
+              await sock.rejectCall(call.id, call.from);
+
+              if (callerJid && (groupAction === 'kick' || groupAction === 'warn')) {
+                const groupMetadata = await getGroupMetadata(sock, groupId);
+                if (await isBotAdmin(sock, groupId, groupMetadata)) {
+                  const callerIsAdmin = await isAdmin(sock, callerJid, groupId, groupMetadata);
+                  if (!callerIsAdmin && groupAction === 'kick') {
+                    await sock.groupParticipantsUpdate(groupId, [callerJid], 'remove');
+                    await sendBotMessage(sock, groupId, {
+                      text: `🚫 @${callerJid.split('@')[0]} was removed for starting a group call.`,
+                      mentions: [callerJid],
+                    });
+                  } else if (!callerIsAdmin && groupAction === 'warn') {
+                    const warning = database.addWarning(groupId, callerJid, 'Started a group call');
+                    const maxWarnings = database.getBotSetting('maxWarnings') || 3;
+                    if (warning.count >= maxWarnings) {
+                      await sock.groupParticipantsUpdate(groupId, [callerJid], 'remove');
+                      database.clearWarnings(groupId, callerJid);
+                      await sendBotMessage(sock, groupId, {
+                        text: `🚫 @${callerJid.split('@')[0]} was removed after reaching ${maxWarnings} warnings for group calls.`,
+                        mentions: [callerJid],
+                      });
+                    } else {
+                      await sendBotMessage(sock, groupId, {
+                        text: `⚠️ @${callerJid.split('@')[0]} was warned for starting a group call.\nWarnings: ${warning.count}/${maxWarnings}`,
+                        mentions: [callerJid],
+                      });
+                    }
+                  }
+                }
+              }
+              continue;
+            }
           }
 
-          // Block the caller if action is 'block'
+          if (!settings.anticall) continue;
+
+          const action = settings.anticallAction || 'block';
+          const callMessage = settings.anticallMessage || defaultMessage;
+          await sock.rejectCall(call.id, call.from);
+
+          if (settings.anticallNotify !== false) {
+            await sendBotMessage(sock, call.from, { text: callMessage }, {});
+          }
+
           if (action === 'block') {
             await sock.updateBlockStatus(call.from, 'block');
           }
@@ -2367,7 +2374,6 @@ const handleAntiMedia = async (sock, msg, groupMetadata) => {
     const sender = msg.key.participant || msg.key.remoteJid;
     const groupSettings = database.getGroupSettings(from);
 
-    // ── Resolve real media type through all Baileys wrappers ────────────────
     function resolveType(message) {
       if (!message) return null;
       const top = Object.keys(message)[0];
@@ -2388,7 +2394,6 @@ const handleAntiMedia = async (sock, msg, groupMetadata) => {
 
     const msgType = resolveType(msg.message);
 
-    // GIF detection: videoMessage with gifPlayback === true
     const isGif = (() => {
       const vm = msg.message?.videoMessage ||
                  msg.message?.ephemeralMessage?.message?.videoMessage ||
@@ -2415,19 +2420,17 @@ const handleAntiMedia = async (sock, msg, groupMetadata) => {
       const botIsAdminChk = await isBotAdmin(sock, from, groupMetadata);
       if (!botIsAdminChk) return;
 
-      // ── Delete the message ─────────────────────────────────────────────────
       const deleteKey = {
         remoteJid:   from,
         fromMe:      msg.key.fromMe || false,
         id:          msg.key.id,
         participant: msg.key.participant || undefined,
       };
-      try { await sock.sendMessage(from, { delete: deleteKey }); } catch (_) {}
+      try { await sendBotMessage(sock, from, { delete: deleteKey }); } catch (_) {}
 
       const senderNum = sender.split('@')[0].split(':')[0];
       const divider   = '━━━━━━━━━━━━━━━━━━━━';
 
-      // ── Fetch all group members for group-wide @mention ────────────────────
       let allMembers = [];
       try {
         const meta = groupMetadata || await sock.groupMetadata(from);
@@ -2437,7 +2440,7 @@ const handleAntiMedia = async (sock, msg, groupMetadata) => {
       if (check.action === 'kick') {
         try {
           await sock.groupParticipantsUpdate(from, [sender], 'remove');
-          await sock.sendMessage(from, {
+          await sendBotMessage(sock, from, {
             text:
               `${check.label}\n${divider}\n` +
               `🚫 @${senderNum} has been *removed* from this group.\n` +
@@ -2455,7 +2458,7 @@ const handleAntiMedia = async (sock, msg, groupMetadata) => {
           try {
             await sock.groupParticipantsUpdate(from, [sender], 'remove');
             database.clearWarnings(from, sender);
-            await sock.sendMessage(from, {
+            await sendBotMessage(sock, from, {
               text:
                 `${check.label}\n${divider}\n` +
                 `🚫 @${senderNum} has been *removed* from this group.\n` +
@@ -2465,9 +2468,8 @@ const handleAntiMedia = async (sock, msg, groupMetadata) => {
             });
           } catch (_) {}
         } else {
-          // Build warning pips e.g. ⚠️⚠️⬜ for 2/3
           const pips = '⚠️'.repeat(result.count) + '⬜'.repeat(maxWarns - result.count);
-          await sock.sendMessage(from, {
+          await sendBotMessage(sock, from, {
             text:
               `${check.label}\n${divider}\n` +
               `⚠️ *WARNING* issued to @${senderNum}\n\n` +
@@ -2481,8 +2483,7 @@ const handleAntiMedia = async (sock, msg, groupMetadata) => {
         }
 
       } else {
-        // delete-only mode
-        await sock.sendMessage(from, {
+        await sendBotMessage(sock, from, {
           text:
             `${check.label}\n${divider}\n` +
             `🗑️ @${senderNum}'s message was deleted.\n` +
@@ -2498,7 +2499,6 @@ const handleAntiMedia = async (sock, msg, groupMetadata) => {
   }
 };
 
-// ── AntiBug crash-pattern detection ─────────────────────────────────────────
 const CRASH_PATTERNS = [
   /\u0000/,
   /\u202E{2,}/,
@@ -2516,7 +2516,6 @@ const isCrashMessage = (text) => {
   return false;
 };
 
-// ── AntiBug handler — called for every incoming message ─────────────────────
 const handleAntibug = async (sock, msg, groupMetadata, isGroup, sender, from) => {
   try {
     if (!database.getBotSetting('antibug')) return;
@@ -2534,7 +2533,6 @@ const handleAntibug = async (sock, msg, groupMetadata, isGroup, sender, from) =>
     const senderNum = (sender || from).split('@')[0].split(':')[0];
     const action    = database.getBotSetting('antibugAction') || 'delete';
 
-
     if (isGroup) {
       const senderIsAdminVal = await isAdmin(sock, sender, from, groupMetadata);
       const senderIsOwnerVal = isOwner(sender);
@@ -2543,11 +2541,10 @@ const handleAntibug = async (sock, msg, groupMetadata, isGroup, sender, from) =>
       const botIsAdminVal = await isBotAdmin(sock, from, groupMetadata);
 
       if (!botIsAdminVal) {
-        // Cannot delete — leave group to protect bot
         try { await sock.groupLeave(from); } catch (_) {}
         try {
           const botJid = getSelfJid(sock);
-          await sock.sendMessage(botJid, {
+          await sendBotMessage(sock, botJid, {
             text:
               `🛡️ *AntiBug Alert*\n` +
               `Left group *${groupMetadata?.subject || from}*\n` +
@@ -2557,13 +2554,12 @@ const handleAntibug = async (sock, msg, groupMetadata, isGroup, sender, from) =>
         return;
       }
 
-      // Bot is admin — delete message then take action
-      try { await sock.sendMessage(from, { delete: msg.key }); } catch (_) {}
+      try { await sendBotMessage(sock, from, { delete: msg.key }); } catch (_) {}
 
       if (action === 'kick') {
         try {
           await sock.groupParticipantsUpdate(from, [sender], 'remove');
-          await sock.sendMessage(from, {
+          await sendBotMessage(sock, from, {
             text: `🛡️ *AntiBug* — @${senderNum} was *removed* for sending a crash message.`,
             mentions: [sender]
           });
@@ -2576,7 +2572,7 @@ const handleAntibug = async (sock, msg, groupMetadata, isGroup, sender, from) =>
           try {
             await sock.groupParticipantsUpdate(from, [sender], 'remove');
             database.clearWarnings(from, sender);
-            await sock.sendMessage(from, {
+            await sendBotMessage(sock, from, {
               text:
                 `🛡️ *AntiBug* — @${senderNum} was *removed*.\n` +
                 `Reached max warnings (${maxWarns}/${maxWarns}) for crash messages.`,
@@ -2584,7 +2580,7 @@ const handleAntibug = async (sock, msg, groupMetadata, isGroup, sender, from) =>
             });
           } catch (_) {}
         } else {
-          await sock.sendMessage(from, {
+          await sendBotMessage(sock, from, {
             text:
               `🛡️ *AntiBug* ⚠️ Warning to @${senderNum}\n` +
               `Crash message deleted. Warnings: *${result.count}/${maxWarns}*`,
@@ -2593,9 +2589,8 @@ const handleAntibug = async (sock, msg, groupMetadata, isGroup, sender, from) =>
         }
 
       } else {
-        // delete-only
         try {
-          await sock.sendMessage(from, {
+          await sendBotMessage(sock, from, {
             text: `🛡️ *AntiBug* — Crash message from @${senderNum} deleted.`,
             mentions: [sender]
           });
@@ -2603,11 +2598,10 @@ const handleAntibug = async (sock, msg, groupMetadata, isGroup, sender, from) =>
       }
 
     } else {
-      // DM — block sender + notify bot's own number
       try { await sock.updateBlockStatus(sender, 'block'); } catch (_) {}
       try {
         const botJid = getSelfJid(sock);
-        await sock.sendMessage(botJid, {
+        await sendBotMessage(sock, botJid, {
           text:
             `🛡️ *AntiBug Alert — DM*\n` +
             `Blocked *${senderNum}* for sending a crash/bug message in private chat.`
@@ -2620,6 +2614,7 @@ const handleAntibug = async (sock, msg, groupMetadata, isGroup, sender, from) =>
 };
 
 module.exports = {
+  createExtraReply,
   handleMessage,
   handleGroupUpdate,
   handleAntilink,

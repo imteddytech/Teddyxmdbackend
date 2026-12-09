@@ -11,7 +11,7 @@
 
 const { EventEmitter } = require('events');
 const axios = require('axios');
-const { loadCommands } = require('./commandLoader');
+const { loadCommands } = require('./commands/commandLoader');
 
 const DEFAULT_TIMEOUT_MS = Math.max(15_000, Math.min(180_000, Number(process.env.TEDDY_DGNS_MEDIA_TIMEOUT_MS) || 90_000));
 const CHAT_JID = 'media-diagnostic@s.whatsapp.net';

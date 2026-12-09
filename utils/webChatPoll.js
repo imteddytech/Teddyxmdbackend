@@ -1,5 +1,5 @@
 /**
- * TEDDY-XMD-ULTRA Ultra — WhatsApp poll vote crypto (utils/webChatPoll.js)
+ * TEDDY-XMD-ULTRA — WhatsApp poll vote crypto (utils/webChatPoll.js)
  *
  * Mirrors Baileys' decryptPollVote (src/Utils/process-message.ts) and adds the
  * inverse so the web UI can cast votes. Pure functions, no Baileys import.

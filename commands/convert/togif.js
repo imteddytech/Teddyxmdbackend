@@ -9,8 +9,8 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
-const ffmpegPath = require('../../utils/ffmpegPath');
-const { getTempDir } = require('../../utils/tempManager');
+const ffmpegPath = require('../../utils/media/ffmpegPath');
+const { getTempDir } = require('../../utils/runtime/tempManager');
 
 const MAX_SECONDS = 45;
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -120,7 +120,7 @@ module.exports = {
 
             // Animated sticker → mp4 via existing converter, then mark as gif
             if (source.kind === 'sticker') {
-                const { webp2mp4 } = require('../../utils/webp2mp4');
+                const { webp2mp4 } = require('../../utils/media/webp2mp4');
                 const mp4 = await webp2mp4(buf);
                 if (!mp4?.length) throw new Error('Sticker conversion returned empty output.');
                 if (mp4.length > MAX_BYTES) throw new Error('Converted GIF is larger than 16MB.');

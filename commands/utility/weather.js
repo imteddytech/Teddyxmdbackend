@@ -3,7 +3,7 @@
  */
 
 const axios = require('axios');
-const { sendButtons } = require('gifted-btns');
+const { sendButtons } = require('../../utils/teddyButtons');
 const database = require('../../database');
 
 module.exports = {
@@ -20,7 +20,7 @@ module.exports = {
       }
 
       const city = args.join(' ');
-      const apiKey = '4902c0f2550f58298ad4146a92b65e10';
+      const apiKey = '[REDACTED-SECRET]';
 
       await sock.sendMessage(extra.from, { react: { text: '⏳', key: msg.key } });
 

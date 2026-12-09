@@ -2,7 +2,7 @@
  * Meme Command - Send random memes
  */
 
-const APIs = require('../../utils/api');
+const APIs = require('../../utils/ai/api');
 const axios = require('axios');
 
 module.exports = {

@@ -1,9 +1,10 @@
 const os = require('os');
+const path = require('path');
 const database = require('../../database');
-const { loadCommands } = require('../../utils/commandLoader');
-const { sendButtons }  = require('gifted-btns');
-const { applyFont }    = require('../../utils/fontConverter');
-const { getSQLiteAuthStats } = require('../../utils/teddyDb/auth-state');
+const { loadCommands } = require('../../utils/commands/commandLoader');
+const { sendButtons }  = require('../../utils/teddyButtons');
+const { applyFont }    = require('../../utils/text/fontConverter');
+const { SESSION_DIR }  = require('../../utils/store/teddyAuth');
 
 const botStartTime = Date.now() - Math.floor(process.uptime() * 1000);
 
@@ -70,13 +71,18 @@ const getDatabaseLines = () => {
             backup = ago ? `ok · ${ago}` : 'ok';
         }
 
-        let session = 'unknown';
+        // Auth is multi-file: count what is actually in the effective session directory.
+        let session = 'not linked';
         try {
-            const stats = getSQLiteAuthStats(database._db);
-            const keys = Number(stats?.totalKeys || 0);
-            if (stats?.verified) session = `verified · ${keys} keys`;
-            else if (stats?.hasCreds) session = `active · ${keys} keys`;
-            else session = 'not verified';
+            const fs = require('fs');
+            const dir = SESSION_DIR;
+            const credsFile = path.join(dir, 'creds.json');
+            if (fs.existsSync(credsFile)) {
+                const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+                const keyFiles = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && f !== 'creds.json');
+                const linked = creds?.registered !== false && !!(creds?.noiseKey && creds?.signedIdentityKey);
+                session = `${linked ? 'verified' : 'active'} · ${keyFiles.length} key files`;
+            }
         } catch (_) {
             session = 'unknown';
         }

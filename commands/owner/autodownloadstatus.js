@@ -14,8 +14,7 @@ const {
   jidNormalizedUser,
 } = require('@whiskeysockets/baileys');
 const database = require('../../database');
-
-const FOOTER = '⚡ *Engineered by Teddy_Ultra*';
+const { isLidJid, resolvePhone } = require('../../utils/jidHelper');
 const ALL_TYPES = [...database.AUTO_DOWNLOAD_STATUS_TYPES];
 const DEFAULT_CONFIG = () => ({
   ...database.AUTO_DOWNLOAD_STATUS_DEFAULTS,
@@ -96,9 +95,42 @@ database.ready
   .then(() => manager.reload())
   .catch(() => {});
 
-function getRealNumber(jid) {
-  const number = manager.number(jid);
-  return number.length >= 7 ? `+${number}` : String(jid || 'Unknown').split('@')[0];
+function statusSenderCandidates(statusKey) {
+  return [...new Set([
+    statusKey?.participantPn,
+    statusKey?.participantAlt,
+    statusKey?.remoteJidAlt,
+    statusKey?.remotePn,
+    statusKey?.participant,
+    statusKey?.remoteJid,
+  ].filter(value => typeof value === 'string' && value && value !== 'status@broadcast'))];
+}
+
+async function resolveStatusSender(sock, statusKey) {
+  const candidates = statusSenderCandidates(statusKey);
+  const alt = candidates.find(value => !isLidJid(value)) || null;
+  let senderJid = candidates[0] || '';
+  let phone = null;
+
+  for (const candidate of candidates) {
+    try {
+      const resolved = await resolvePhone(sock, candidate, { alt });
+      if (resolved && String(resolved).replace(/\D/g, '').length >= 7) {
+        senderJid = candidate;
+        phone = String(resolved).replace(/\D/g, '');
+        break;
+      }
+    } catch (_) {}
+  }
+
+  // Do not display numeric LIDs as if they were real phone numbers.
+  return {
+    senderJid,
+    // Status messages carry pushName on the message, not consistently on key.
+    // If no phone mapping is available, use that name instead of printing Unknown.
+    senderNumber: phone ? `+${phone}` : (statusKey?.pushName || statusKey?.notify || 'Contact'),
+    phoneDigits: phone || '',
+  };
 }
 
 function getMediaInfo(content) {
@@ -121,15 +153,11 @@ function getOwnerJid(sock) {
   return raw ? jidNormalizedUser(raw) : '';
 }
 
-function makeCaption(senderName, senderNumber, type, caption, time) {
-  return [
-    '╭─⌈ 📲 *STATUS DOWNLOADED* ⌋',
-    `│ 👤 *From:* ${senderName ? `${senderName} (${senderNumber})` : senderNumber}`,
-    caption ? `│ 💬 *Caption:* ${caption}` : '',
-    `│ 📁 *Type:* ${type}`,
-    `│ ⏰ *Time:* ${time}`,
-    `╰⊷ ${FOOTER}`,
-  ].filter(Boolean).join('\n');
+function makeCaption(senderName, senderNumber, caption = '') {
+  const from = senderName && senderNumber !== senderName
+    ? `${senderName} (${senderNumber})`
+    : senderNumber;
+  return [`From: ${from}`, caption].filter(Boolean).join('\n');
 }
 
 async function handleAutoDownloadStatus(sock, statusKey, resolvedMessage) {
@@ -149,10 +177,9 @@ async function handleAutoDownloadStatus(sock, statusKey, resolvedMessage) {
     const type = media?.type || 'text';
     if ((!media && !text) || !manager.config.downloadTypes.includes(type)) return false;
 
-    const senderJid = statusKey.participantPn || statusKey.remoteJidAlt ||
-      statusKey.participant || statusKey.remoteJid || '';
+    const { senderJid, senderNumber, phoneDigits } = await resolveStatusSender(sock, statusKey);
     const ownerNumber = manager.number(manager.config.ownerJid || getOwnerJid(sock));
-    if (manager.config.skipOwnerStatus && ownerNumber && manager.number(senderJid) === ownerNumber) return false;
+    if (manager.config.skipOwnerStatus && ownerNumber && phoneDigits === ownerNumber) return false;
 
     const destination = manager.config.mode === 'private'
       ? (manager.config.ownerJid || getOwnerJid(sock))
@@ -160,20 +187,12 @@ async function handleAutoDownloadStatus(sock, statusKey, resolvedMessage) {
     if (!destination) return false;
 
     const destinationJid = jidNormalizedUser(destination);
-    // handler.js and index.js can observe the same status. Use a short-lived
-    // in-memory claim while processing, then persist the completed download in
-    // SQLite only after delivery succeeds.
+    // Guard against duplicate upserts while a status is downloading, then
+    // persist the completed download in SQLite only after delivery succeeds.
     if (!manager.claim(statusId)) return false;
 
     try {
-      const senderNumber = getRealNumber(senderJid);
-      const caption = makeCaption(
-        statusKey.pushName || '',
-        senderNumber,
-        type,
-        media?.caption,
-        new Date().toLocaleTimeString(),
-      );
+      const caption = makeCaption(statusKey.pushName || '', senderNumber, media?.caption);
 
       if (media) {
         const cleanMedia = { ...media.media };
@@ -182,13 +201,17 @@ async function handleAutoDownloadStatus(sock, statusKey, resolvedMessage) {
           key: { remoteJid: 'status@broadcast', id: statusId, participant: senderJid, fromMe: false },
           message: { [`${type}Message`]: cleanMedia },
         };
+        let timeout;
         const buffer = await Promise.race([
           downloadMediaMessage(downloadMessage, 'buffer', {}, {
             logger: { level: 'silent', child: () => ({}) },
             reuploadRequest: sock.updateMediaMessage,
           }),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('status download timeout')), 20_000)),
-        ]);
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('status download timeout')), 20_000);
+            timeout.unref?.();
+          }),
+        ]).finally(() => clearTimeout(timeout));
         if (!buffer?.length) return false;
 
         const payload = {};
@@ -205,16 +228,9 @@ async function handleAutoDownloadStatus(sock, statusKey, resolvedMessage) {
           if (media.media.mimetype) payload.mimetype = media.media.mimetype;
         }
         await sock.sendMessage(destinationJid, payload);
-        if (type === 'sticker') await sock.sendMessage(destinationJid, { text: caption });
       } else {
         await sock.sendMessage(destinationJid, {
-          text: [
-            '╭─⌈ 📲 *STATUS DOWNLOADED* ⌋',
-            `│ 👤 *From:* ${statusKey.pushName ? `${statusKey.pushName} (${senderNumber})` : senderNumber}`,
-            `│ 📝 *Text:* ${text.text}`,
-            `│ ⏰ *Time:* ${new Date().toLocaleTimeString()}`,
-            `╰⊷ ${FOOTER}`,
-          ].join('\n'),
+          text: makeCaption(statusKey.pushName || '', senderNumber, text.text),
         });
       }
 
@@ -272,16 +288,15 @@ async function execute(sock, msg, args, extra = {}) {
 
   if (!sub) {
     const c = manager.config;
+    const prefix = extra.prefix || '.';
     return reply(sock, chatId, msg,
-      `╭─⌈ 📲 *AUTO-DOWNLOAD STATUS* ⌋\n│\n` +
-      `│ Status: ${c.enabled ? '✅ ON' : '❌ OFF'}\n` +
-      `│ Mode: ${c.mode === 'private' ? '🔒 Private DM' : `🌐 Public (${c.publicJid || 'not set'})`}\n` +
-      `│ Types: ${c.downloadTypes.join(', ') || 'none'}\n│ Total: ${c.totalDownloaded || 0} downloaded\n` +
-      `│ Skip own status: ${c.skipOwnerStatus ? '✅' : '❌'}\n│\n` +
-      `├─⊷ ${extra.prefix || '.'}ads on/off\n├─⊷ ${extra.prefix || '.'}ads private\n` +
-      `├─⊷ ${extra.prefix || '.'}ads public <jid> | here\n├─⊷ ${extra.prefix || '.'}ads types [add/remove/all/reset] <type>\n` +
-      `├─⊷ ${extra.prefix || '.'}ads exclude/include <number>\n├─⊷ ${extra.prefix || '.'}ads skipown on/off\n` +
-      `├─⊷ ${extra.prefix || '.'}ads stats | logs [limit] | clear\n╰⊷ ${FOOTER}`,
+      `*Auto-download status: ${c.enabled ? 'ON' : 'OFF'}*\n` +
+      `Mode: ${c.mode === 'private' ? 'Private DM' : `Public (${c.publicJid || 'not set'})`}\n\n` +
+      `${prefix}ads on / off\n` +
+      `${prefix}ads private\n` +
+      `${prefix}ads public here / <JID>\n` +
+      `${prefix}ads types add / remove <type>\n` +
+      `${prefix}ads stats / logs / clear`,
     );
   }
 
@@ -394,9 +409,9 @@ async function execute(sock, msg, args, extra = {}) {
 }
 
 module.exports = {
-  name: 'autodownloadstatus',
-  aliases: ['ads', 'autosave', 'autostatussave', 'autodlstatus'],
-  category: 'automation',
+  name: 'autostatusdl',
+  aliases: ['ads', 'autosave', 'autosavestatus', 'autodlstatus'],
+  category: 'owner',
   description: 'Automatically download WhatsApp statuses',
   usage: '.ads on|off|private|public <jid>|stats',
   ownerOnly: true,

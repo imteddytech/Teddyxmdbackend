@@ -1,17 +1,16 @@
 /**
- * Sticker Command
- * Convert any image/video/gif into a perfect square WhatsApp sticker
- * (animated for videos), cropping to fill 512x512 like .crop.
+ * Crop Command
+ * Crop any sticker/image/video into a perfect square sticker (animated for videos)
  */
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { exec } = require('child_process');
-const ffmpegPath = require('../../utils/ffmpegPath');
+const ffmpegPath = require('../../utils/media/ffmpegPath');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const webp = require('node-webpmux');
-const { getTempDir, deleteTempFile } = require('../../utils/tempManager');
+const { getTempDir, deleteTempFile } = require('../../utils/runtime/tempManager');
 const database = require('../../database');
 
 // Max file size: 50MB
@@ -39,22 +38,22 @@ const resolveMedia = (message) => {
 
 module.exports = {
   name: 'sticker',
-  aliases: ['s', 'stiker'],
-  description: 'Convert image/video/gif to a perfect square sticker (animated for videos)',
-  usage: '.sticker (reply to image/video/gif) [packname|author]',
+  aliases: ['s', 'stkr'],
+  description: 'sticker/image/video to a perfect square sticker (animated for videos)',
+  usage: '.sticker (reply to sticker/image/video)',
   category: 'general',
-
+  
   async execute(sock, msg, args, extra) {
     // Declare temp files outside try block so they're available in finally
     const tmpDir = getTempDir();
     const tempInput = path.join(tmpDir, `temp_${Date.now()}`);
-    const tempOutput = path.join(tmpDir, `sticker_${Date.now()}.webp`);
+    const tempOutput = path.join(tmpDir, `crop_${Date.now()}.webp`);
     const tempFiles = [tempInput, tempOutput];
-
+    
     try {
       // The message that will be quoted in the reply
       const messageToQuote = msg;
-
+      
       // The message object that contains the media to be downloaded
       let targetMessage = msg;
 
@@ -72,16 +71,16 @@ module.exports = {
       }
 
       const mediaInfo = resolveMedia(targetMessage);
-
+      
       if (!mediaInfo) {
-        return extra.reply('🖼️ Reply to an *image*, *video*, or *gif* that you want to turn into a sticker.');
+        return extra.reply('✂️ Reply to a *sticker*, *image*, or *video* that you want to crop.');
       }
 
       const { type, media } = mediaInfo;
       const mediaMessage = media;
 
       if (!mediaMessage) {
-        return extra.reply('🖼️ Please reply to an image/video/gif with .sticker, or send one with .sticker as the caption.');
+        return extra.reply('✂️ Please reply to an image/video/sticker with .crop, or send an image/video/sticker with .crop as the caption.');
       }
 
       // Download media
@@ -105,8 +104,8 @@ module.exports = {
       fs.writeFileSync(tempInput, mediaBuffer);
 
       // Check if media is animated (GIF or video)
-      const isAnimated = mediaMessage.mimetype?.includes('gif') ||
-                        mediaMessage.mimetype?.includes('video') ||
+      const isAnimated = mediaMessage.mimetype?.includes('gif') || 
+                        mediaMessage.mimetype?.includes('video') || 
                         mediaMessage.seconds > 0 ||
                         type === 'videoMessage';
 
@@ -118,7 +117,7 @@ module.exports = {
       // For videos: more aggressive compression, lower quality, shorter duration
       // For images: standard compression
       let ffmpegCommand;
-
+      
       if (isAnimated) {
         if (isLargeFile) {
           // Large video: very aggressive compression, max 2 seconds, very low quality
@@ -157,11 +156,11 @@ module.exports = {
 
       // Read the WebP file
       let webpBuffer = fs.readFileSync(tempOutput);
-
+      
       // Check final file size
       const finalSizeKB = webpBuffer.length / 1024;
       console.log(`Final sticker size: ${Math.round(finalSizeKB)} KB`);
-
+      
       // If still too large, we'll send it anyway but log a warning
       if (finalSizeKB > 1000) { // 1MB limit for WhatsApp stickers
         console.log(`⚠️ Warning: Sticker size (${Math.round(finalSizeKB)} KB) exceeds recommended limit but will be sent anyway`);
@@ -171,16 +170,11 @@ module.exports = {
       const img = new webp.Image();
       await img.load(webpBuffer);
 
-      // Optional args: .sticker packname|author
-      const input = args.join(' ').trim();
-      const [packArg, authorArg] = input ? input.split('|').map(s => s.trim()) : [];
-
       // Create metadata
       const json = {
         'sticker-pack-id': crypto.randomBytes(32).toString('hex'),
-        'sticker-pack-name': packArg || database.getBotSetting('packname') || 'supreme',
-        'sticker-pack-publisher': authorArg || database.getBotSetting('author') || '',
-        'emojis': ['🖼️']
+        'sticker-pack-name': database.getBotSetting('packname') || 'TEDDY-XMD-ULTRA',
+        'emojis': ['✂️']
       };
 
       // Create exif buffer
@@ -196,13 +190,13 @@ module.exports = {
       const finalBuffer = await img.save(null);
 
       // Send the sticker
-      await sock.sendMessage(extra.from, {
+      await sock.sendMessage(extra.from, { 
         sticker: finalBuffer
       }, { quoted: messageToQuote });
 
     } catch (error) {
-      console.error('Sticker command error:', error);
-      await extra.reply('❌ Failed to create sticker! Try with an image, video, or gif.');
+      console.error('Crop command error:', error);
+      await extra.reply('❌ Failed to crop sticker! Try with an image or video.');
     } finally {
       // Always cleanup temp files
       tempFiles.forEach(file => deleteTempFile(file));

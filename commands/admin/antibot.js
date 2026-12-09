@@ -24,7 +24,7 @@ const BOT_PATTERNS = [
 ];
 
 // Own bot name is never kicked
-const WHITELIST_PATTERNS = [/teddy-xmd-ultra/i, /teddy[\s\-_]?x/i, /teddy[\s\-_]?ultra/i];
+const WHITELIST_PATTERNS = [/junex/i, /june[\s\-_]?x/i, /june[\s\-_]?ultra/i];
 
 const isWhitelisted = (name) => !!name && WHITELIST_PATTERNS.some(p => p.test(name));
 const isBotName    = (name) => !!name && !isWhitelisted(name) && BOT_PATTERNS.some(p => p.test(name));

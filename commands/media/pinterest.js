@@ -10,10 +10,12 @@ const processedMessages = new Set();
 
 module.exports = {
   name: 'pinterest',
-  aliases: ['pindl', 'pinterestdl'],
+  // 'pin' removed: .pin is now the App-State chat-pin command. Keeping it here
+  // made the loader drop the alias with a shadow warning on every boot.
+  aliases: ['pint', 'pindl', 'pinterestdl'],
   category: 'media',
-  description: 'Download images/videos from Pinterest',
-  usage: '.pinterest <Pinterest URL>',
+  description: 'Search Pinterest images or download a Pinterest URL',
+  usage: '.pin <search terms> | .pinterest <Pinterest URL>',
   
   async execute(sock, msg, args, extra) {
     try {
@@ -30,17 +32,15 @@ module.exports = {
         processedMessages.delete(msg.key.id);
       }, 5 * 60 * 1000);
       
-      const text = msg.message?.conversation || 
-                   msg.message?.extendedTextMessage?.text ||
-                   args.join(' ');
-      
-      if (!text) {
+      const text = args.join(' ').trim() ||
+                   msg.message?.conversation ||
+                   msg.message?.extendedTextMessage?.text || '';
+      if (!args.length) {
         return await extra.reply(
-          '📌 *Pinterest Downloader*\n\n' +
-          'Download images or videos from Pinterest.\n\n' +
-          `Usage: ${database.getBotSetting('prefix')}pinterest <Pinterest URL>\n\n` +
-          'Example:\n' +
-          `${database.getBotSetting('prefix')}pinterest https://in.pinterest.com/pin/1109363320773690068/`
+          '📌 *Pinterest Search / Downloader*\n\n' +
+          `Search: ${database.getBotSetting('prefix') || '.'}pin <search terms>\n` +
+          `Download: ${database.getBotSetting('prefix') || '.'}pinterest <Pinterest URL>\n\n` +
+          'Example: .pin sunset landscape'
         );
       }
       
@@ -58,7 +58,50 @@ module.exports = {
       }
       
       if (!urlMatch) {
-        return await extra.reply('❌ Please provide a valid Pinterest pin URL!\n\nExamples:\n• https://in.pinterest.com/pin/1109363320773690068/\n• https://pin.it/dddddd\n• pin.it/dddddd');
+        const query = text.trim();
+        await sock.sendMessage(extra.from, { react: { text: '📌', key: msg.key } });
+
+        let searchResponse;
+        try {
+          searchResponse = await axios.get('https://apis.xcasper.space/api/search/pinterest', {
+            params: { q: query },
+            timeout: 15000,
+          });
+        } catch (error) {
+          console.error('[pinterest search] API error:', error.message || error);
+          return await extra.reply('❌ Pinterest search is unavailable right now. Please try again later.');
+        }
+
+        const payload = searchResponse.data || {};
+        const images = (Array.isArray(payload.images) ? payload.images : [])
+          .filter((image) => typeof image?.imageUrl === 'string' && /^https?:\/\//i.test(image.imageUrl))
+          .slice(0, 5);
+        if (!payload.success || images.length === 0) {
+          return await extra.reply(`❌ No Pinterest images found for: "${query}"`);
+        }
+
+        const totalFound = Number(payload.totalPinsFound) || images.length;
+        for (let i = 0; i < images.length; i++) {
+          const image = images[i];
+          const caption = [
+            i === 0 ? `📌 *Pinterest Search:* "${query}"` : `📌 *Image ${i + 1}/${images.length}*`,
+            i === 0 ? `📊 *Found:* ${totalFound} · *Showing:* ${images.length}` : '',
+            image.name && image.name !== 'Untitled' ? `📝 ${image.name}` : '',
+            image.source && image.source !== 'Uploaded by user' ? `📡 Source: ${image.source}` : '',
+          ].filter(Boolean).join('\n');
+
+          try {
+            await sock.sendMessage(extra.from, {
+              image: { url: image.imageUrl },
+              caption,
+            }, { quoted: msg });
+          } catch (error) {
+            console.error('[pinterest search] image send failed:', error.message || error);
+            if (i === 0) return await extra.reply('❌ Pinterest returned an image that could not be sent.');
+          }
+          if (i < images.length - 1) await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        return;
       }
       
       const pinterestUrl = urlMatch[0];
@@ -182,4 +225,3 @@ module.exports = {
     }
   },
 };
-

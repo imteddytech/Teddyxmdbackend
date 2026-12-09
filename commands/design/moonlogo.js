@@ -2,7 +2,7 @@ const { createCanvas } = require('@napi-rs/canvas');
 const database = require('../../database');
 
 function getBotName() {
-  return database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA-Ultra';
+  return database.getBotSetting('botName') || 'TEDDY-XMD-ULTRA';
 }
 
 function getFooter() {

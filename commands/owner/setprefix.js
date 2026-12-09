@@ -25,12 +25,17 @@ module.exports = {
       const input = args[0].toLowerCase();
       const newPrefix = input === 'none' ? '' : args[0];
 
-      if (newPrefix.length > 3) {
+      // String.length counts UTF-16 code units, not user-perceived characters.
+      // Count grapheme clusters so emoji prefixes (including joined emoji) work.
+      const prefixLength = typeof Intl.Segmenter === 'function'
+        ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(newPrefix)).length
+        : Array.from(newPrefix).length;
+
+      if (prefixLength > 3) {
         return extra.reply('❌ Prefix must be 1-3 characters long!');
       }
 
       // Persist to database and update runtime config
-      db.setBotSetting('prefix', newPrefix);
       db.setBotSetting('prefix', newPrefix);
 
       if (newPrefix === '') {

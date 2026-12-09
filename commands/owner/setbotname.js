@@ -3,7 +3,7 @@
  */
 const db = require('../../database');
 
-const DEFAULT_BOT_NAME = 'TEDDY-XMD-ULTRA-Ultra';
+const DEFAULT_BOT_NAME = 'TEDDY-XMD-ULTRA';
 
 module.exports = {
   name: 'setbotname',

@@ -1,16 +1,16 @@
 /**
  * Crop Command
- * Crop any sticker/image/video into a perfect square sticker (animated for videos)
+ * Crop any sticker/image/GIF/video into a perfect square sticker (animated for GIFs/videos)
  */
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { exec } = require('child_process');
-const ffmpegPath = require('../../utils/ffmpegPath');
+const ffmpegPath = require('../../utils/media/ffmpegPath');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const webp = require('node-webpmux');
-const { getTempDir, deleteTempFile } = require('../../utils/tempManager');
+const { getTempDir, deleteTempFile } = require('../../utils/runtime/tempManager');
 const database = require('../../database');
 
 // Max file size: 50MB
@@ -22,15 +22,17 @@ const getQuotedMessage = (message) =>
   message.message?.listResponseMessage?.contextInfo?.quotedMessage ||
   null;
 
+const MEDIA_TYPES = new Set(['imageMessage', 'stickerMessage', 'videoMessage', 'documentMessage', 'gifMessage']);
+
 const resolveMedia = (message) => {
   const messageType = Object.keys(message.message || {})[0];
-  if (messageType === 'imageMessage' || messageType === 'stickerMessage' || messageType === 'videoMessage' || messageType === 'documentMessage') {
+  if (MEDIA_TYPES.has(messageType)) {
     return { type: messageType, media: message.message[messageType] };
   }
   const quoted = getQuotedMessage(message);
   if (!quoted) return null;
   const quotedType = Object.keys(quoted || {})[0];
-  if (quotedType === 'imageMessage' || quotedType === 'stickerMessage' || quotedType === 'videoMessage' || quotedType === 'documentMessage') {
+  if (MEDIA_TYPES.has(quotedType)) {
     return { type: quotedType, media: quoted[quotedType] };
   }
   return null;
@@ -39,8 +41,8 @@ const resolveMedia = (message) => {
 module.exports = {
   name: 'crop',
   aliases: ['square', 'cropper'],
-  description: 'Crop sticker/image/video to a perfect square sticker (animated for videos)',
-  usage: '.crop (reply to sticker/image/video)',
+  description: 'Crop sticker/image/GIF/video to a perfect square sticker (GIFs and videos stay animated)',
+  usage: '.crop (reply to a sticker/image/GIF/video)',
   category: 'general',
   
   async execute(sock, msg, args, extra) {
@@ -73,14 +75,14 @@ module.exports = {
       const mediaInfo = resolveMedia(targetMessage);
       
       if (!mediaInfo) {
-        return extra.reply('✂️ Reply to a *sticker*, *image*, or *video* that you want to crop.');
+        return extra.reply('✂️ Reply to a *sticker*, *image*, *GIF*, or *video* that you want to crop.');
       }
 
       const { type, media } = mediaInfo;
       const mediaMessage = media;
 
       if (!mediaMessage) {
-        return extra.reply('✂️ Please reply to an image/video/sticker with .crop, or send an image/video/sticker with .crop as the caption.');
+        return extra.reply('✂️ Please reply to an image/GIF/video/sticker with .crop, or send one with .crop as the caption.');
       }
 
       // Download media
@@ -103,27 +105,30 @@ module.exports = {
       // Write media to temp file
       fs.writeFileSync(tempInput, mediaBuffer);
 
-      // Check if media is animated (GIF or video)
-      const isAnimated = mediaMessage.mimetype?.includes('gif') || 
-                        mediaMessage.mimetype?.includes('video') || 
-                        mediaMessage.seconds > 0 ||
-                        type === 'videoMessage';
+      // WhatsApp may represent GIFs as videoMessage + gifPlayback, or as a
+      // GIF document (and older clients may use gifMessage). Detect all forms.
+      const mimeType = String(mediaMessage.mimetype || '').toLowerCase();
+      const fileName = String(mediaMessage.fileName || mediaMessage.filename || '').toLowerCase();
+      const isGif = type === 'gifMessage' || mediaMessage.gifPlayback === true ||
+                    mimeType.includes('gif') || /\.gif(?:$|[?#])/.test(fileName);
+      const isAnimated = isGif || mimeType.startsWith('video/') ||
+                         Number(mediaMessage.seconds) > 0 || type === 'videoMessage';
 
       // Get file size to determine compression level
       const fileSizeKB = mediaBuffer.length / 1024;
       const isLargeFile = fileSizeKB > 5000; // 5MB threshold
 
       // Convert to WebP using ffmpeg with crop to square
-      // For videos: more aggressive compression, lower quality, shorter duration
-      // For images: standard compression
+      // Animated GIF/video inputs become animated WebP stickers; still images
+      // use the standard single-frame conversion.
       let ffmpegCommand;
       
       if (isAnimated) {
         if (isLargeFile) {
-          // Large video: very aggressive compression, max 2 seconds, very low quality
+          // Large animation: very aggressive compression, max 2 seconds, very low quality
           ffmpegCommand = `"${ffmpegPath()}" -i "${tempInput}" -t 2 -vf "crop=min(iw\\,ih):min(iw\\,ih),scale=512:512,fps=8" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 30 -compression_level 6 -b:v 100k -max_muxing_queue_size 1024 "${tempOutput}"`;
         } else {
-          // Normal video: aggressive compression, max 3 seconds, lower quality
+          // Normal animation: aggressive compression, max 3 seconds, lower quality
           ffmpegCommand = `"${ffmpegPath()}" -i "${tempInput}" -t 3 -vf "crop=min(iw\\,ih):min(iw\\,ih),scale=512:512,fps=12" -c:v libwebp -preset default -loop 0 -vsync 0 -pix_fmt yuva420p -quality 50 -compression_level 6 -b:v 150k -max_muxing_queue_size 1024 "${tempOutput}"`;
         }
       } else {

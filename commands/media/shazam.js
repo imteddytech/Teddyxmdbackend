@@ -1,13 +1,13 @@
 const axios = require("axios");
 const FormData = require("form-data");
 const { downloadMediaMessage } = require("@whiskeysockets/baileys");
-const { sendButtons } = require("gifted-btns");
+const { sendButtons } = require('../../utils/teddyButtons');
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { exec } = require("child_process");
-const ffmpegPath = require('../../utils/ffmpegPath');
-const APIs = require("../../utils/api");
+const ffmpegPath = require('../../utils/media/ffmpegPath');
+const APIs = require("../../utils/ai/api");
 const { promisify } = require("util");
 const yts = require("yt-search");
 
@@ -96,6 +96,29 @@ async function extractAudioClip(buffer, durationSec = 15) {
     } catch {
         try { fs.unlinkSync(inputPath); } catch {}
         return buffer;
+    }
+}
+
+// ─── ffmpeg: convert MP3 buffer to OGG/Opus (WhatsApp voice note) ────────────
+async function convertToOpus(buffer) {
+    const tmpDir = path.join(os.tmpdir(), "shazam_opus");
+    if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
+
+    const ts = Date.now();
+    const inputPath = path.join(tmpDir, `in_${ts}.mp3`);
+    const outputPath = path.join(tmpDir, `out_${ts}.ogg`);
+
+    fs.writeFileSync(inputPath, buffer);
+
+    try {
+        await execAsync(
+            `"${ffmpegPath()}" -v quiet -nostats -i "${inputPath}" -c:a libopus -b:a 64k -ac 1 -ar 48000 -f ogg -y "${outputPath}"`,
+            { timeout: 60000 },
+        );
+        return fs.readFileSync(outputPath);
+    } finally {
+        try { fs.unlinkSync(inputPath); } catch {}
+        try { fs.unlinkSync(outputPath); } catch {}
     }
 }
 
@@ -241,26 +264,15 @@ async function searchYouTube(query) {
     return result.videos[0];
 }
 
-// ─── YouTube audio download (via utils API helpers) ──────────────────────────
+// ─── YouTube audio download (via Supreme API) ────────────────────────────────
 async function downloadAudio(videoUrl) {
-    const downloaders = [
-        { name: "Izumi", fn: APIs.getIzumiDownloadByUrl },
-        { name: "EliteProTech", fn: APIs.getEliteProTechDownloadByUrl },
-    ];
+    const res = await APIs.getSupremeYouTubeAudioByUrl(videoUrl);
+    if (res?.download) return { result: res.download, title: res.title };
+    throw new Error("Supreme API returned no audio download URL");
+}
 
-    let lastErr;
-    for (const d of downloaders) {
-        try {
-            const res = await d.fn(videoUrl);
-            if (res?.download) {
-                return { result: res.download, title: res.title };
-            }
-        } catch (err) {
-            lastErr = err;
-            console.log(`[SHAZAM] ${d.name} download failed: ${err.message}`);
-        }
-    }
-    throw new Error(lastErr?.message || "All download APIs failed");
+function safeFileName(str) {
+    return String(str).replace(/[\\/:*?"<>|]/g, "").replace(/\s+/g, " ").trim().slice(0, 100) || "song";
 }
 
 // ─── Command ──────────────────────────────────────────────────────────────────
@@ -375,11 +387,14 @@ module.exports = {
             const ytQuery = encodeURIComponent(`${songInfo.title} ${songInfo.artist}`);
             const ytUrl   = `https://www.youtube.com/results?search_query=${ytQuery}`;
 
-            const playBtnId = `shazam_play_${dateNow}`;
-            const playBtnText = "▶️ Play";
+            const formats = [
+                { mode: "audio", id: `shazam_audio_${dateNow}`, text: "🎵 Audio (MP3)" },
+                { mode: "doc",   id: `shazam_doc_${dateNow}`,   text: "📄 Document (MP3)" },
+                { mode: "ptt",   id: `shazam_ptt_${dateNow}`,   text: "🎙️ Voice Note" },
+            ];
 
             const allButtons = [
-                { id: playBtnId, text: playBtnText },
+                ...formats.map((f) => ({ id: f.id, text: f.text })),
                 {
                     name: "cta_url",
                     buttonParamsJson: JSON.stringify({
@@ -408,13 +423,12 @@ module.exports = {
                 await sock.sendMessage(from, { text: plain }, { quoted: msg });
             }
 
-            // ── Listen for Play button tap ────────────────────────────────────
-            let handled = false;
+            // ── Listen for format button taps ─────────────────────────────────
+            let busy = false;
+            let cachedMp3 = null;
             let cleanupTimer;
 
-            const handlePlayTap = async (event) => {
-                if (handled) return;
-
+            const handleFormatTap = async (event) => {
                 const list = event?.messages || [];
                 for (const m of list) {
                     if (!m?.message) continue;
@@ -424,74 +438,76 @@ module.exports = {
 
                     console.log(`[SHAZAM] tap id=${selectedId} text=${selectedText}`);
 
-                    const isOurTap =
-                        selectedId === playBtnId ||
-                        (!selectedId && selectedText === playBtnText);
-                    if (!isOurTap) continue;
+                    const chosen = formats.find(
+                        (f) =>
+                            selectedId === f.id ||
+                            (!selectedId && selectedText === f.text),
+                    );
+                    if (!chosen) continue;
 
-                    // One download per result
-                    handled = true;
-                    sock.ev.off("messages.upsert", handlePlayTap);
-                    clearTimeout(cleanupTimer);
+                    // Ignore taps while a download is already running
+                    if (busy) return;
+                    busy = true;
 
                     await sock.sendMessage(from, { react: { text: "🔍", key: msg.key } });
 
-                    let filePath;
                     try {
-                        const searchTerm = `${songInfo.title} ${songInfo.artist}`;
-                        const video = await searchYouTube(searchTerm);
+                        // Download MP3 once, reuse for other formats
+                        if (!cachedMp3) {
+                            const searchTerm = `${songInfo.title} ${songInfo.artist}`;
+                            const video = await searchYouTube(searchTerm);
 
-                        await sock.sendMessage(from, { react: { text: "⬇️", key: msg.key } });
+                            await sock.sendMessage(from, { react: { text: "⬇️", key: msg.key } });
 
-                        const apiData = await downloadAudio(video.url);
-
-                        filePath = path.join(os.tmpdir(), `shazam_play_${dateNow}.mp3`);
-                        const audioStream = await axios({
-                            method: "get",
-                            url: apiData.result,
-                            responseType: "stream",
-                            timeout: 600000,
-                        });
-                        const writer = fs.createWriteStream(filePath);
-                        audioStream.data.pipe(writer);
-                        await new Promise((resolve, reject) => {
-                            writer.on("finish", resolve);
-                            writer.on("error", reject);
-                        });
-
-                        if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
-                            throw new Error("Download failed — file is empty");
+                            const apiData = await downloadAudio(video.url);
+                            cachedMp3 = await APIs.downloadAudioBuffer(apiData.result);
                         }
 
                         await sock.sendMessage(from, { react: { text: "📤", key: msg.key } });
 
-                        await sock.sendMessage(from, {
-                            audio: fs.readFileSync(filePath),
-                            mimetype: "audio/mpeg",
-                        }, { quoted: m });
+                        const fileName = `${safeFileName(`${songInfo.artist} - ${songInfo.title}`)}.mp3`;
+
+                        if (chosen.mode === "audio") {
+                            await sock.sendMessage(from, {
+                                audio: cachedMp3,
+                                mimetype: "audio/mpeg",
+                            }, { quoted: m });
+                        } else if (chosen.mode === "doc") {
+                            await sock.sendMessage(from, {
+                                document: cachedMp3,
+                                mimetype: "audio/mpeg",
+                                fileName,
+                            }, { quoted: m });
+                        } else if (chosen.mode === "ptt") {
+                            const opus = await convertToOpus(cachedMp3);
+                            await sock.sendMessage(from, {
+                                audio: opus,
+                                mimetype: "audio/ogg; codecs=opus",
+                                ptt: true,
+                            }, { quoted: m });
+                        }
 
                         await sock.sendMessage(from, { react: { text: "✅", key: msg.key } });
 
                     } catch (err) {
-                        console.error("[SHAZAM play]", err.message);
+                        console.error("[SHAZAM download]", err.message);
                         await sock.sendMessage(from, { react: { text: "❌", key: msg.key } });
                         await sock.sendMessage(from, {
                             text: `❌ Download failed: ${err.message}\n\n_Try: \`.play ${songInfo.title} ${songInfo.artist}\`_`,
                         }, { quoted: m });
                     } finally {
-                        if (filePath && fs.existsSync(filePath)) {
-                            try { fs.unlinkSync(filePath); } catch {}
-                        }
+                        busy = false;
                     }
                     return;
                 }
             };
 
-            sock.ev.on("messages.upsert", handlePlayTap);
+            sock.ev.on("messages.upsert", handleFormatTap);
 
             // Auto-remove listener after 10 minutes to avoid memory leak
             cleanupTimer = setTimeout(() => {
-                sock.ev.off("messages.upsert", handlePlayTap);
+                sock.ev.off("messages.upsert", handleFormatTap);
+                cachedMp3 = null;
             }, 10 * 60 * 1000);
 
         } catch (err) {

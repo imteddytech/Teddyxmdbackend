@@ -6,10 +6,10 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { exec } = require('child_process');
-const ffmpegPath = require('../../utils/ffmpegPath');
+const ffmpegPath = require('../../utils/media/ffmpegPath');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const webp = require('node-webpmux');
-const { getTempDir, deleteTempFile } = require('../../utils/tempManager');
+const { getTempDir, deleteTempFile } = require('../../utils/runtime/tempManager');
 const database = require('../../database');
 
 // Max file size: 50MB

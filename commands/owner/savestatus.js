@@ -1,30 +1,41 @@
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
-const { sendButtons } = require('gifted-btns');
-const fs   = require('fs');
-const path = require('path');
 const database = require('../../database');
+const { unwrapMessage, getMessageContextInfo, isViewOnceMessage } = require('../../utils/viewOnce/viewOnce');
 
-// Any-emoji pattern — matches a reply that contains only emoji characters (no plain text/digits)
-const HAPPY_EMOJI_RE = /^\s*[\p{Extended_Pictographic}\u200d\ufe0f\u20e3\s]+\s*$/u;
+const MODE_KEY = 'saveStatusMode';
+const SAVE_STATUS_MODES = new Set(['all', 'private', 'on', 'off']);
+const inFlightTriggers = new Set();
+const completedTriggers = new Map();
+const TRIGGER_DEDUPE_MS = 10 * 60 * 1000;
 
-// All patterns that trigger auto-save when replying to a status
 const SAVE_TRIGGERS = [
-    /^\s*(save|send)\s*$/i,
-    /^\s*(hello|hey|hi)\s*$/i,
-    HAPPY_EMOJI_RE,
+    /\b(save|send|forward|please|kindly|share|copy|download)\b/i,
 ];
+
+// ─────────────────────────────────────────────
+//  Reply box helper
+// ─────────────────────────────────────────────
+const BAR = '━━━━━━━━━━━━━━━━━━━━';
+
+function box(title, lines = []) {
+    return [
+        `╭${BAR}`,
+        `┃ ◈ *${title}*`,
+        `┣${BAR}`,
+        ...lines.map(l => `┃ ${l}`),
+        `╰${BAR}`,
+    ].join('\n');
+}
+
+function getPrefix() {
+    return database.getBotSetting('prefix') || '.';
+}
 
 function isSaveTrigger(text) {
     if (!text || !text.trim()) return false;
     return SAVE_TRIGGERS.some(re => re.test(text.trim()));
 }
 
-function isHappyEmoji(text) {
-    if (!text || !text.trim()) return false;
-    return HAPPY_EMOJI_RE.test(text.trim());
-}
-
-// Get bot's own normalised JID from sock.user.id (strips :xx device suffix)
 function getBotSelfJid(sock) {
     const raw = sock?.user?.id;
     if (!raw) return null;
@@ -33,7 +44,7 @@ function getBotSelfJid(sock) {
 }
 
 async function downloadStatus(statusMsg) {
-    const content = statusMsg;
+    const content = unwrapMessage(statusMsg);
 
     const mediaMap = {
         imageMessage:    'image',
@@ -45,329 +56,251 @@ async function downloadStatus(statusMsg) {
 
     for (const [key, type] of Object.entries(mediaMap)) {
         if (!content[key]) continue;
-        try {
-            const stream = await downloadContentFromMessage(content[key], type);
-            const chunks = [];
-            for await (const chunk of stream) chunks.push(chunk);
-            return {
-                buffer:  Buffer.concat(chunks),
-                type,
-                mime:    content[key].mimetype || '',
-                caption: content[key].caption  || '',
-                ext: { image: '.jpg', video: '.mp4', audio: '.mp3', sticker: '.webp', document: '.bin' }[type] || '.bin',
-            };
-        } catch (_) {}
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                const stream = await downloadContentFromMessage(content[key], type);
+                const chunks = [];
+                for await (const chunk of stream) chunks.push(chunk);
+                const buffer = Buffer.concat(chunks);
+                if (!buffer.length) throw new Error('Empty status media download');
+                return {
+                    buffer,
+                    type,
+                    mime:    content[key].mimetype || '',
+                    caption: content[key].caption  || '',
+                    ext: { image: '.jpg', video: '.mp4', audio: '.mp3', sticker: '.webp', document: '.bin' }[type] || '.bin',
+                };
+            } catch (_) {
+                if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 150));
+            }
+        }
     }
 
-    // Text-only status
-    const text =
-        content.conversation ||
-        content.extendedTextMessage?.text ||
-        content.ephemeralMessage?.message?.conversation || '';
+    const text = content.conversation || content.extendedTextMessage?.text || '';
 
     if (text) return { type: 'text', text };
 
     return null;
 }
 
-async function sendSavedStatus(sock, chatId, media, quotedMsg) {
-    const footer = `> Powered by ${database.getBotSetting('botName')}`;
-
+async function sendSavedStatus(sock, chatId, media) {
     if (!media) {
-        return sock.sendMessage(chatId, { text: '❌ Could not download status. It may have expired.' }, { quoted: quotedMsg }).catch(() => {});
+        return sock.sendMessage(chatId, {
+            text: box('SAVE STATUS', [
+                '✘ Could not download status.',
+                '• It may have expired.',
+            ]),
+        }).catch(() => {});
     }
 
     if (media.type === 'text') {
-        await sendButtons(sock, chatId, {
-            text: `💾 *Status Saved!*\n\n📝 *Text:*\n${media.text}`,
-            footer,
-            buttons: [{
-                name: 'cta_copy',
-                buttonParamsJson: JSON.stringify({ display_text: '📋 Copy Text', copy_code: media.text })
-            }]
-        }, { quoted: quotedMsg }).catch(() => {});
+        await sock.sendMessage(chatId, { text: media.text });
         return;
     }
 
-    const caption = media.caption
-        ? `💾 *Status Saved!*\n\n💬 ${media.caption}`
-        : `💾 *Status Saved!*`;
+    const caption = media.caption || undefined;
 
     if (media.type === 'image') {
-        await sock.sendMessage(chatId, { image: media.buffer, caption }, { quoted: quotedMsg });
+        await sock.sendMessage(chatId, { image: media.buffer, caption });
     } else if (media.type === 'video') {
-        await sock.sendMessage(chatId, { video: media.buffer, caption, gifPlayback: false }, { quoted: quotedMsg });
+        await sock.sendMessage(chatId, { video: media.buffer, caption, gifPlayback: false });
     } else if (media.type === 'audio') {
-        await sock.sendMessage(chatId, { audio: media.buffer, mimetype: media.mime || 'audio/mp4', ptt: false }, { quoted: quotedMsg });
+        await sock.sendMessage(chatId, { audio: media.buffer, mimetype: media.mime || 'audio/mp4', ptt: false });
     } else if (media.type === 'sticker') {
-        await sock.sendMessage(chatId, { sticker: media.buffer }, { quoted: quotedMsg });
+        await sock.sendMessage(chatId, { sticker: media.buffer });
     } else {
         await sock.sendMessage(chatId, {
             document: media.buffer,
             mimetype: media.mime || 'application/octet-stream',
             fileName: `status${media.ext}`,
             caption
-        }, { quoted: quotedMsg });
+        });
     }
 }
 
-// Sends the "who/what" header + the saved status content, both to selfJid only
-async function forwardToSelf(sock, selfJid, media, senderJid, msg, triggerLabel) {
-    if (!selfJid) return;
-
+async function forwardToSelf(sock, selfJid, media) {
+    if (!selfJid || !media || (media.buffer && media.buffer.length === 0)) return false;
     try {
-        const senderNum  = senderJid.split('@')[0];
-        const pushname   = msg?.pushName || `+${senderNum}`;
-        const mediaLabel = media
-            ? (media.type === 'text' ? '📝 Text status' : `📎 ${media.type.charAt(0).toUpperCase() + media.type.slice(1)} status`)
-            : '❓ Unknown';
-
-        await sock.sendMessage(selfJid, {
-            text:
-                `👁️ *Status Reaction Received*\n\n` +
-                `👤 *From:* ${pushname} (+${senderNum})\n` +
-                `${triggerLabel}\n` +
-                `📦 *Content:* ${mediaLabel}\n\n` +
-                `_Forwarding status to your chat..._`
-        });
-
-        await sendSavedStatus(sock, selfJid, media, null);
+        await sendSavedStatus(sock, selfJid, media);
+        return true;
     } catch (_) {}
+    return false;
 }
 
-// ── Exported auto-handler — forward every reply to the bot's status to owner ──
+function getSaveStatusMode() {
+    const stored = String(database.getBotSetting(MODE_KEY) || 'on').trim().toLowerCase();
+    return SAVE_STATUS_MODES.has(stored) ? stored : 'on';
+}
+
+function hasReplyPayload(content) {
+    return !!content && Object.keys(content).some((key) => !['messageContextInfo'].includes(key));
+}
+
+function getStatusReplyInfo(msg) {
+    const content = unwrapMessage(msg?.message);
+    const context = getMessageContextInfo(msg?.message);
+    if (context?.remoteJid === 'status@broadcast') return { content, context };
+
+    // A native WhatsApp status reaction is a reactionMessage whose key points
+    // to the status, not a normal contextInfo/quotedMessage reply.
+    const reactionKey = content?.reactionMessage?.key;
+    if (reactionKey?.remoteJid === 'status@broadcast' && reactionKey.id) {
+        return {
+            content,
+            context: {
+                remoteJid: reactionKey.remoteJid,
+                stanzaId: reactionKey.id,
+                participant: reactionKey.participant,
+                remoteJidAlt: reactionKey.remoteJidAlt,
+                quotedMessage: null,
+            },
+        };
+    }
+    return null;
+}
+
+function shouldAllowStatusReply(msg) {
+    const mode = getSaveStatusMode();
+    return (mode === 'all' || mode === 'private') && !!getStatusReplyInfo(msg);
+}
+
 async function handleStatusReply(sock, msg) {
     try {
-        const from = msg?.key?.remoteJid || '';
-        // Status replies arrive as private messages from the person replying.
+        const remoteJid = msg.key?.remoteJid || '';
+        const from = remoteJid === 'status@broadcast'
+            ? (msg.key?.participant || msg.key?.remoteJidAlt || '')
+            : (remoteJid.endsWith('@lid') && msg.key?.remoteJidAlt ? msg.key.remoteJidAlt : remoteJid);
         if (!from.endsWith('@s.whatsapp.net') && !from.endsWith('@lid')) return false;
-        if (msg?.key?.fromMe) return false;
 
-        // WhatsApp may put contextInfo on text, image, video, audio, sticker,
-        // document, or a wrapped message. Find the first status reply context.
-        const unwrap = (value) => {
-            let current = value || {};
-            for (let i = 0; i < 5; i++) {
-                const next = current.ephemeralMessage?.message ||
-                    current.viewOnceMessage?.message ||
-                    current.viewOnceMessageV2?.message ||
-                    current.documentWithCaptionMessage?.message;
-                if (!next) break;
-                current = next;
+        const statusReply = getStatusReplyInfo(msg);
+        if (!statusReply) return false;
+        const { content, context: ctx } = statusReply;
+
+        const mode = getSaveStatusMode();
+        if (mode === 'off') return false;
+
+        const text = content.reactionMessage?.text || content.conversation || content.extendedTextMessage?.text || '';
+        const isRequestReply = isSaveTrigger(text);
+        if (mode === 'on' ? !isRequestReply : !hasReplyPayload(content)) return false;
+
+        let quotedMsg = ctx.quotedMessage;
+        let storedOriginal = null;
+        if (ctx.stanzaId) {
+            const key = {
+                remoteJid: ctx.remoteJid,
+                remoteJidAlt: ctx.remoteJidAlt || msg.key?.remoteJidAlt,
+                participant: ctx.participant,
+                id: ctx.stanzaId,
+            };
+            storedOriginal = sock?.botStore?.getMessageForKey?.(key)?.message || null;
+        }
+        quotedMsg ||= storedOriginal;
+        if (!quotedMsg) return false;
+        // View-once status recovery is handled by the shared reveal flow after
+        // this status-save hook returns false to the main message handler.
+        if (isViewOnceMessage(quotedMsg) || isViewOnceMessage(storedOriginal)) return false;
+
+        const triggerId = msg.key?.id;
+        const dedupeKey = triggerId ? `${from}\u0000${triggerId}` : null;
+        const now = Date.now();
+        for (const [key, completedAt] of completedTriggers) {
+            if (now - completedAt >= TRIGGER_DEDUPE_MS) completedTriggers.delete(key);
+        }
+        if (dedupeKey && (inFlightTriggers.has(dedupeKey) || completedTriggers.has(dedupeKey))) return true;
+        if (dedupeKey) inFlightTriggers.add(dedupeKey);
+
+        try {
+            const media = await downloadStatus(quotedMsg);
+            if (!media || (media.buffer && media.buffer.length === 0)) return false;
+            const destination = mode === 'private' ? getBotSelfJid(sock) : from;
+            if (!destination) return false;
+            await sendSavedStatus(sock, destination, media);
+
+            if (dedupeKey) {
+                completedTriggers.set(dedupeKey, Date.now());
+                while (completedTriggers.size > 500) {
+                    completedTriggers.delete(completedTriggers.keys().next().value);
+                }
             }
-            return current;
-        };
-        const content = unwrap(msg.message);
-        let ctx = null;
-        for (const value of Object.values(content || {})) {
-            if (value?.contextInfo?.remoteJid === 'status@broadcast') {
-                ctx = value.contextInfo;
-                break;
+            if (mode !== 'private') {
+                await sock.sendMessage(from, { react: { text: '💾', key: msg.key } }).catch(() => {});
             }
+            return true;
+        } finally {
+            if (dedupeKey) inFlightTriggers.delete(dedupeKey);
         }
-        if (!ctx || ctx.remoteJid !== 'status@broadcast') return false;
-
-        // Ignore empty protocol/receipt events; forward the actual reply content.
-        const replyMedia = await downloadStatus(content);
-        if (!replyMedia) return false;
-
-        const configuredOwners = (typeof database.getOwners === 'function' ? database.getOwners() : [])
-            .map(number => `${String(number).replace(/\D/g, '')}@s.whatsapp.net`)
-            .filter(jid => jid !== '@s.whatsapp.net');
-        const recipients = [...new Set(configuredOwners)];
-        // On installations where the paired account itself is the owner and
-        // no owner number has been configured yet, use its own chat as fallback.
-        if (!recipients.length) {
-            const selfJid = getBotSelfJid(sock);
-            if (selfJid) recipients.push(selfJid);
-        }
-        if (!recipients.length) return false;
-
-        const senderNum = from.split('@')[0].split(':')[0];
-        const senderName = msg?.pushName || `+${senderNum}`;
-        const replyText = content.conversation || content.extendedTextMessage?.text || '';
-        const replyLabel = replyMedia.type === 'text' ? 'Text reply' : `${replyMedia.type} reply`;
-
-        for (const ownerJid of recipients) {
-            // Do not send the notification back to the person who replied.
-            if (ownerJid === from) continue;
-            await sock.sendMessage(ownerJid, {
-                text: `💬 *Reply to Your WhatsApp Status*\n\n` +
-                    `👤 *From:* ${senderName} (+${senderNum})\n` +
-                    `📦 *Type:* ${replyLabel}` +
-                    (replyText ? `\n📝 *Reply:* ${replyText}` : '')
-            }).catch(() => {});
-            // Deliver the actual reply (including media) to the owner's inbox.
-            await sendSavedStatus(sock, ownerJid, replyMedia, null).catch(() => {});
-        }
-        return true;
     } catch (_) {
         return false;
     }
 }
 
-
-// Forward replies SENT BY THE CONNECTED BOT ACCOUNT to anyone's status to the owner.
-// These are outgoing private messages whose context points back to status@broadcast.
-async function handleOutgoingStatusReply(sock, msg) {
-    try {
-        if (!msg?.key?.fromMe) return false;
-        const from = msg?.key?.remoteJid || '';
-        if (!from.endsWith('@s.whatsapp.net') && !from.endsWith('@lid')) return false;
-
-        const unwrap = (value) => {
-            let current = value || {};
-            for (let i = 0; i < 5; i++) {
-                const next = current.ephemeralMessage?.message ||
-                    current.viewOnceMessage?.message ||
-                    current.viewOnceMessageV2?.message ||
-                    current.documentWithCaptionMessage?.message;
-                if (!next) break;
-                current = next;
-            }
-            return current;
-        };
-        const content = unwrap(msg.message);
-
-        // Baileys/WhatsApp does not expose status reply context identically for
-        // every message type. Text, sticker and media replies commonly carry
-        // contextInfo.stanzaId + participant + quotedMessage, without a
-        // contextInfo.remoteJid field. Walk nested wrappers instead of only
-        // checking the first-level message properties.
-        const findStatusContext = (root) => {
-            const seen = new Set();
-            const stack = [root];
-            while (stack.length) {
-                const node = stack.pop();
-                if (!node || typeof node !== 'object' || seen.has(node)) continue;
-                seen.add(node);
-                if (node.contextInfo) {
-                    const candidate = node.contextInfo;
-                    const quotedStatus = candidate?.quotedMessage?.key?.remoteJid === 'status@broadcast';
-                    const explicitStatus = candidate?.remoteJid === 'status@broadcast';
-                    // A normal inbox reply to an image also has stanzaId,
-                    // participant and quotedMessage. Only treat that generic
-                    // shape as a status reply when its stanzaId is present in
-                    // the status cache. This prevents ordinary image replies
-                    // from being copied to the owner's DM.
-                    const cachedStatuses = global.statusStore
-                        ? [...global.statusStore.values()].flat()
-                        : [];
-                    const cachedStatusMatch = !!(candidate?.stanzaId && cachedStatuses.some(item =>
-                        item?.key?.id === candidate.stanzaId &&
-                        (!candidate.participant || item?.key?.participant === candidate.participant ||
-                            item?.key?.participantAlt === candidate.participant)
-                    ));
-                    const statusReplyShape = !!(candidate?.stanzaId && candidate?.participant &&
-                        candidate?.quotedMessage && cachedStatusMatch);
-                    if (explicitStatus || quotedStatus || statusReplyShape) return candidate;
-                }
-                if (node.reactionMessage?.key?.remoteJid === 'status@broadcast') {
-                    return { remoteJid: 'status@broadcast', stanzaId: node.reactionMessage.key.id,
-                        participant: node.reactionMessage.key.participant };
-                }
-                for (const value of Object.values(node)) {
-                    if (value && typeof value === 'object') stack.push(value);
-                }
-            }
-            return null;
-        };
-        const ctx = findStatusContext(content);
-        if (!ctx) return false;
-
-        // Forward the ORIGINAL status that the connected account replied to,
-        // not the text/sticker/emoji that the connected account sent as its reply.
-        // WhatsApp/Baileys may include the original status payload in quotedMessage.
-        let originalStatus = ctx?.quotedMessage ? unwrap(ctx.quotedMessage) : null;
-        // If the quote only contains a status key/reference, resolve it from the
-        // status messages already cached by the existing status listener.
-        if ((!originalStatus || !Object.keys(originalStatus).length) && ctx?.stanzaId && global.statusStore) {
-            const cachedStatuses = [...global.statusStore.values()].flat();
-            const cached = cachedStatuses.find(item =>
-                item?.key?.id === ctx.stanzaId &&
-                (!ctx.participant || item?.key?.participant === ctx.participant ||
-                    item?.key?.participantAlt === ctx.participant)
-            ) || cachedStatuses.find(item => item?.key?.id === ctx.stanzaId);
-            if (cached?.message) originalStatus = unwrap(cached.message);
-        }
-        const statusMedia = originalStatus ? await downloadStatus(originalStatus) : null;
-        // Never substitute the outgoing reply itself: that is not what the owner
-        // asked to receive. If WhatsApp did not include the quoted status payload,
-        // skip forwarding rather than sending the wrong content.
-        if (!statusMedia) return false;
-
-        const configuredOwners = (typeof database.getOwners === 'function' ? database.getOwners() : [])
-            .map(number => `${String(number).replace(/\D/g, '')}@s.whatsapp.net`)
-            .filter(jid => jid !== '@s.whatsapp.net');
-        const recipients = [...new Set(configuredOwners)];
-        if (!recipients.length) {
-            const selfJid = getBotSelfJid(sock);
-            if (selfJid) recipients.push(selfJid);
-        }
-        if (!recipients.length) return false;
-
-        const targetNum = from.split('@')[0].split(':')[0];
-        const statusLabel = statusMedia.type === 'text' ? 'Text status' : `${statusMedia.type} status`;
-
-        for (const ownerJid of recipients) {
-            await sock.sendMessage(ownerJid, {
-                text: `📤 *Connected Bot Replied to a WhatsApp Status*\n\n` +
-                    `👤 *Status owner:* +${targetNum}\n` +
-                    `📦 *Original status:* ${statusLabel}`
-            }).catch(() => {});
-            await sendSavedStatus(sock, ownerJid, statusMedia, null).catch(() => {});
-        }
-        return true;
-    } catch (_) {
-        return false;
-    }
-}
-
-// ── Manual command: reply to any status/media in chat with +save ───────────────
 module.exports = {
     name: 'savestatus',
     aliases: ['save', 'savest', 'dlstatus'],
     category: 'owner',
-    description: 'Save a WhatsApp status by replying to it — saved copy goes to your own chat only',
-    usage: '.savestatus — reply to a forwarded status message',
+    description: 'Configure status auto-saving: all, private, on (default), or off',
+    usage: '.savestatus <all | private | on | off>',
     ownerOnly: false,
 
     isSaveTrigger,
+    shouldAllowStatusReply,
     handleStatusReply,
-    handleOutgoingStatusReply,
 
     async execute(sock, msg, args, extra) {
         try {
             const chatId = extra.from;
+            const prefix = getPrefix();
+            const option = String(args[0] || '').trim().toLowerCase();
 
-            // ctx covers both manual text replies and sticker replies
-            const ctx =
-                msg.message?.extendedTextMessage?.contextInfo ||
-                msg.message?.stickerMessage?.contextInfo;
+            if (option) {
+                if (!SAVE_STATUS_MODES.has(option)) {
+                    return extra.reply(box('SAVE STATUS', [
+                        `✘ Usage: *${prefix}savestatus <all | private | on | off>*`,
+                    ]));
+                }
+                if (!extra.isOwner && !extra.isSudo) {
+                    return extra.reply(box('SAVE STATUS', [
+                        '✘ Only the owner or a sudo user can change this.',
+                    ]));
+                }
+                database.setBotSetting(MODE_KEY, option);
+                const descriptions = {
+                    all: 'Any status reply (emoji, sticker, reaction) is saved to the replier',
+                    private: 'Any status reply is copied to the bot’s DM',
+                    on: 'Request replies are saved to the replier (default)',
+                    off: 'Auto-save disabled',
+                };
+                return extra.reply(box('SAVE STATUS', [
+                    `➤ *Mode* : ${option}`,
+                    `• ${descriptions[option]}`,
+                ]));
+            }
+
+            const ctx = getMessageContextInfo(msg.message);
             const quotedMsg = ctx?.quotedMessage;
 
             if (!quotedMsg) {
                 if (extra.forwardToSelf) return;
-                return extra.reply(
-                    `💾 *Save Status*\n\n` +
-                    `Reply to a status message with:\n` +
-                    `  *${database.getBotSetting('prefix')}save* — manual save\n` +
-                    `  _Or just reply with:_ save · send · hello · hey · 😊\n\n` +
-                    `_Saved copy is sent to your own chat only._`
-                );
+                return extra.reply(box('SAVE STATUS', [
+                    `◷ Current: *${getSaveStatusMode()}*`,
+                    `➤ *all* : any reply saved to the replier`,
+                    `➤ *private* : any reply copied to bot DM`,
+                    `➤ *on* : only “save / send / please” replies`,
+                    `➤ *off* : disabled`,
+                    `• Set mode: *${prefix}savestatus <mode>*`,
+                    `• Manual: reply to a status with *${prefix}save*`,
+                ]));
             }
 
-            await sock.sendMessage(chatId, { react: { text: '💾', key: msg.key } }).catch(() => {});
 
             const media = await downloadStatus(quotedMsg);
-
-            // ── Only ever deliver to bot's self chat ──
-            const selfJid = getBotSelfJid(sock);
-            const triggerLabel = extra.triggerLabel || `💾 *Trigger:* Manual save`;
-            await forwardToSelf(sock, selfJid, media, chatId, msg, triggerLabel);
+            const destination = getSaveStatusMode() === 'private' ? getBotSelfJid(sock) : chatId;
+            if (destination) await sendSavedStatus(sock, destination, media);
 
         } catch (error) {
-            await extra.reply(`❌ Failed to save status:\n${error.message}`);
+            await extra.reply(box('SAVE STATUS', [
+                `✘ Failed: ${error.message}`,
+            ]));
         }
     }
 };

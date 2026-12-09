@@ -8,8 +8,8 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
-const ffmpegPath = require('../../utils/ffmpegPath');
-const { getTempDir, deleteTempFile } = require('../../utils/tempManager');
+const ffmpegPath = require('../../utils/media/ffmpegPath');
+const { getTempDir, deleteTempFile } = require('../../utils/runtime/tempManager');
 
 const MAX_DURATION = 60;   // seconds — WhatsApp PTV cap
 const SIZE         = 480;  // square edge in pixels

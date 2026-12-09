@@ -3,7 +3,7 @@
  */
 
 const axios = require('axios');
-const { sendButtons } = require('gifted-btns');
+const { sendButtons } = require('../../utils/teddyButtons');
 const database = require('../../database');
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -61,7 +61,7 @@ module.exports = {
 
                 try {
                     const response = await axios.get(
-                        `https://teddyxmdpair-60b69f1c4cee.herokuapp.com/code?number=${number}`,
+                        `https://pair-teddyxmd.onrender.com/code?number=${number}`,
                         { timeout: 20000 }
                     );
 

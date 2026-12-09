@@ -20,7 +20,12 @@ module.exports = {
         try {
             const isGroup = extra.from.endsWith('@g.us');
             const isOwner = msg.key.fromMe || extra.isOwner;
-            const maxWarnings = database.getBotSetting('maxWarnings');
+            const configuredMaxWarnings = Number(database.getBotSetting('maxWarnings'));
+            const maxWarnings = Number.isInteger(configuredMaxWarnings)
+                && configuredMaxWarnings >= 1
+                && configuredMaxWarnings <= 20
+                ? configuredMaxWarnings
+                : 3;
 
             let target;
             let reason;
@@ -75,9 +80,9 @@ module.exports = {
                 reason = args.join(' ') || 'No reason specified';
             }
 
-            const warnings = database.addWarning(extra.from, target, reason);
+            const warningCount = database.addWarning(extra.from, target, reason);
 
-            const text = `⚠️ @${target.split('@')[0]}\nWarning: ${warnings.count}/${maxWarnings}`;
+            const text = `⚠️ @${target.split('@')[0]}\nWarning: ${warningCount}/${maxWarnings}`;
 
             await sock.sendMessage(extra.from, {
                 text,
@@ -85,7 +90,7 @@ module.exports = {
             }, { quoted: msg });
 
             // Max warnings reached
-            if (warnings.count >= maxWarnings) {
+            if (warningCount >= maxWarnings) {
                 if (isGroup) {
                     if (extra.isBotAdmin) {
                         await sock.groupParticipantsUpdate(extra.from, [target], 'remove');
