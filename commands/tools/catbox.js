@@ -1,6 +1,6 @@
 /**
  * ToURL Command
- * Upload any file to pone.rs via URL or quoted media (permanent hosting)
+ * Upload any file to TEDDY X UPLOADER via URL or quoted media
  */
 
 const axios = require('axios');
@@ -11,93 +11,35 @@ const { sendButtons } = require('../../utils/teddyButtons');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const database = require('../../database');
 
-const PONE_BASE = 'https://pone.rs';
 
-// pone.rs is a pomf-style host. Try the known endpoint shapes in order.
-const UPLOAD_ATTEMPTS = [
-    { endpoint: `${PONE_BASE}/upload.php`, field: 'files[]' },
-    { endpoint: `${PONE_BASE}/upload`,     field: 'files[]' },
-    { endpoint: `${PONE_BASE}/upload`,     field: 'file' }
-];
+const TEDDY_UPLOADER_URL = 'https://files.teddytech.store/api/upload';
 
-/**
- * Pull a hosted URL out of whatever pone.rs returns (JSON or plain text)
- */
-function extractUrl(data) {
-    if (!data) return null;
+async function uploadToTeddy(fileBuffer, fileName, contentType) {
+    const form = new FormData();
+    form.append('file', fileBuffer, {
+        filename: fileName,
+        contentType: contentType
+    });
 
-    if (typeof data === 'string') {
-        const trimmed = data.trim();
-        try {
-            return extractUrl(JSON.parse(trimmed));
-        } catch {
-            const match = trimmed.match(/https?:\/\/[^\s"'<>]+/);
-            return match ? match[0] : null;
-        }
+    const { data } = await axios.post(TEDDY_UPLOADER_URL, form, {
+        headers: form.getHeaders(),
+        timeout: 120000,
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity
+    });
+
+    const url = data?.url || data?.data?.url;
+    if (!url || !/^https?:\/\//i.test(url)) {
+        throw new Error(data?.error || 'TEDDY X UPLOADER returned no URL');
     }
-
-    if (Array.isArray(data)) {
-        for (const item of data) {
-            const found = extractUrl(item);
-            if (found) return found;
-        }
-        return null;
-    }
-
-    if (typeof data === 'object') {
-        if (typeof data.url === 'string' && data.url.startsWith('http')) return data.url;
-        if (data.files) {
-            const found = extractUrl(data.files);
-            if (found) return found;
-        }
-        if (data.data) {
-            const found = extractUrl(data.data);
-            if (found) return found;
-        }
-        if (typeof data.url === 'string') return `${PONE_BASE}/${data.url.replace(/^\//, '')}`;
-    }
-
-    return null;
-}
-
-async function uploadToPone(fileBuffer, fileName, contentType) {
-    let lastError;
-
-    for (const { endpoint, field } of UPLOAD_ATTEMPTS) {
-        try {
-            const form = new FormData();
-            form.append(field, fileBuffer, {
-                filename: fileName,
-                contentType: contentType
-            });
-
-            const { data } = await axios.post(endpoint, form, {
-                headers: {
-                    ...form.getHeaders(),
-                    'User-Agent': 'Mozilla/5.0'
-                },
-                timeout: 60000,
-                maxBodyLength: Infinity,
-                maxContentLength: Infinity
-            });
-
-            const url = extractUrl(data);
-            if (url) return url;
-
-            lastError = new Error('Unexpected response from pone.rs');
-        } catch (err) {
-            lastError = err;
-        }
-    }
-
-    throw lastError || new Error('Upload failed or was rejected by pone.rs');
+    return url;
 }
 
 module.exports = {
     name: 'tourl',
     aliases: ['pone', 'upload', 'tolink'],
     category: 'tools',
-    description: 'Upload a file to pone.rs via URL or quoted media (permanent hosting)',
+    description: 'Upload a file to TEDDY X UPLOADER via URL or quoted media',
     usage: '.tourl <file-url> or reply to media',
 
     async execute(sock, msg, args, extra) {
@@ -162,22 +104,22 @@ module.exports = {
                 fileSizeKB = (fileBuffer.byteLength / 1024).toFixed(1);
             }
 
-            // ─── Upload to pone.rs ──────────────────────────────────
-            const hostedUrl = await uploadToPone(fileBuffer, fileName, contentType);
+            // ─── Upload to TEDDY X UPLOADER ─────────────────────────
+            const hostedUrl = await uploadToTeddy(fileBuffer, fileName, contentType);
 
             if (!hostedUrl || !hostedUrl.startsWith('http')) {
-                throw new Error('Upload failed or was rejected by pone.rs');
+                throw new Error('Upload failed or was rejected by TEDDY X UPLOADER');
             }
 
             await sock.sendMessage(extra.from, { react: { text: '✅', key: msg.key } });
 
             const hostedName = hostedUrl.split('/').pop();
             const responseText =
-                ` *📦 File Hosted on pone.rs*\n\n` +
+                ` *📦 File Hosted on TEDDY X UPLOADER*\n\n` +
                 ` *File:* ${hostedName}\n` +
                 ` *Size:* ${fileSizeKB} KB\n` +
                 ` *Hosted:* ${hostedUrl}\n\n` +
-                ` ♾️ _This link is permanent_`;
+                ` ♾️ _Hosted by files.teddytech.store_`;
 
             await sendButtons(sock, extra.from, {
                 text: responseText,
@@ -204,7 +146,7 @@ module.exports = {
             console.error('TOURL ERROR:', error);
             await sock.sendMessage(extra.from, { react: { text: '❌', key: msg.key } });
 
-            let errMsg = '❌ Failed to upload to pone.rs: ';
+            let errMsg = '❌ Failed to upload to TEDDY X UPLOADER: ';
             if (error.code === 'ECONNABORTED') errMsg += 'Request timed out (file may be too large)';
             else if (error.code === 'ERR_FR_MAX_BODY_LENGTH_EXCEEDED') errMsg += 'File exceeds the 200MB limit';
             else errMsg += (error.message || 'Unknown error');
