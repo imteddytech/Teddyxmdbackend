@@ -16,8 +16,8 @@ const remoteStore = require('./utils/store/remoteStore');
 const DB_DIR  = path.resolve(process.env.TEDDY_DB_DIR || path.join(__dirname, 'database'));
 const DB_FILE = path.resolve(process.env.TEDDY_DB_FILE || path.join(DB_DIR, 'teddyDb.db'));
 const DB_BACKUP_FILE = path.resolve(process.env.TEDDY_DB_BACKUP_FILE || path.join(DB_DIR, 'teddyDb.db.backup'));
-const LEGACY_DB_FILE = path.resolve(process.env.TEDDY_LEGACY_DB_FILE || path.join(DB_DIR, 'june-ultra.db'));
-const LEGACY_DB_BACKUP_FILE = path.resolve(process.env.TEDDY_LEGACY_DB_BACKUP_FILE || path.join(DB_DIR, 'june-ultra.db.backup'));
+const LEGACY_DB_FILE = path.resolve(process.env.TEDDY_LEGACY_DB_FILE || path.join(DB_DIR, 'teddyDb-legacy.db'));
+const LEGACY_DB_BACKUP_FILE = path.resolve(process.env.TEDDY_LEGACY_DB_BACKUP_FILE || path.join(DB_DIR, 'teddyDb-legacy.db.backup'));
 const DB_BACKUP_DEBOUNCE_MS = Number(process.env.TEDDY_DB_BACKUP_DEBOUNCE_MS) || 15 * 1000;
 const DB_BACKUP_INTERVAL_MS = Number(process.env.TEDDY_DB_BACKUP_INTERVAL_MS) || 15 * 60 * 1000;
 const DB_SCHEMA_VERSION = '6';
@@ -1684,7 +1684,7 @@ const setBotSetting = (key, value) => {
   return true;
 };
 
-const DEFAULT_COMMON_FOOTER = '© 𝐉𝐔𝐍𝐄𝐗 𝐔𝐋𝐓𝐑𝐀';
+const DEFAULT_COMMON_FOOTER = '© 𝐓𝐄𝐃𝐃𝐘-𝐗𝐌𝐃';
 const COMMON_FOOTER_KEY = 'footerText';
 const MAX_COMMON_FOOTER_LENGTH = 240;
 const MEDIA_DOWNLOAD_COMMANDS = new Set([
@@ -1701,8 +1701,12 @@ const runWithCommonFooterCommand = (commandName, callback) =>
 const getCommonFooter = () => {
   const stored = getBotSetting(COMMON_FOOTER_KEY);
   const botName = String(getBotSetting('botName') || 'TEDDY-XMD-ULTRA').trim();
-  const footer = typeof stored === 'string' && stored.trim() ? stored.trim() : DEFAULT_COMMON_FOOTER;
-  return footer.replace(/\$\{\s*botname\s*\}/gi, botName);
+  let footer = typeof stored === 'string' && stored.trim() ? stored.trim() : DEFAULT_COMMON_FOOTER;
+  // Migrate the old June X Ultra branding when it is still saved in an existing database.
+  if (footer === '© 𝐉𝐔𝐍𝐄𝐗 𝐔𝐋𝐓𝐑𝐀' || /june[\\s_-]*x(?:[\\s_-]*ultra)?/i.test(footer)) {
+    footer = DEFAULT_COMMON_FOOTER;
+  }
+  return footer.replace(/\\$\\{\\s*botname\\s*\\}/gi, botName);
 };
 
 const setCommonFooter = (text) => {
