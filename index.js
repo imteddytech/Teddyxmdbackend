@@ -1156,6 +1156,12 @@ function detectPlatform() {
   }
 }
 
+const { sendButtons } = require('./utils/teddyButtons')
+const WELCOME_IMAGE_URL = 'https://files.teddytech.store/f/bf191ae6-8e69-4b58-ad8a-e69bb2848e94.jpeg'
+const WELCOME_GROUP_URL = 'https://chat.whatsapp.com/FncVjQcrmRbL6gzONkzbBa?s=cl&p=a&iam=2'
+const WELCOME_CHANNEL_URL = 'https://whatsapp.com/channel/0029Vb6NveDBPzjPa4vIRt3n'
+const WELCOME_PLATFORM_URL = 'https://host.teddytech.store'
+
 // Send the owner welcome message after connection.
 async function sendWelcomeMessage(sock) {
     // Baileys can emit more than one `open` update for the same socket. Mark
@@ -1190,15 +1196,11 @@ async function sendWelcomeMessage(sock) {
         const welcomeText = applyFont(`
 ┏━━━✧ CONNECTED ✧━━━━
 ┃✧ Prefix: [ ${prefix} ]
-┃✧ Bot: ${teddyDatabase.getBotSetting('botName')}
 ┃✧ Version: v${teddyDatabase.VERSION}
 ┃✧ Owner: ${ownerName}
 ┃✧ Connected: @${connectedNumber}
 ┃✧ Platform: ${platform}
 ┃✧ Status: online 
-┃✧ Time (${timeZone}): ${connectedTime}
-┃✧ TGroup: @JOXG
-┃✧ Telegram: @Teddy
 ┗━━━━━━━━━━━━━━━` )
 
         let outgoingText = welcomeText
@@ -1217,9 +1219,22 @@ while keys rebuild. Then: instant ⚡`
             outgoingText = `${welcomeText}${readmore}\n${warmUpText}`
         }
 
-        await sock.sendMessage(botJid, {
+        // Same native-button path the menu uses: image header + link buttons.
+        // sendButtons falls back to plain text on its own if buttons fail.
+        const ctaUrl = (display_text, url) => ({
+            name: 'cta_url',
+            buttonParamsJson: JSON.stringify({ display_text, url }),
+        })
+        await sendButtons(sock, botJid, {
+            image: { url: WELCOME_IMAGE_URL },
             text: outgoingText,
+            footer: 'Powered by Teddy',
             mentions: [botJid],
+            buttons: [
+                ctaUrl('👥 JOIN GROUP', WELCOME_GROUP_URL),
+                ctaUrl('📢 FOLLOW CHANNEL', WELCOME_CHANNEL_URL),
+                ctaUrl('☁️ GET PLATFORM', WELCOME_PLATFORM_URL),
+            ],
         })
 
         clearPersistedSessionErrorState()
