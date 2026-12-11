@@ -11,7 +11,7 @@
   "dependencies": {
     "@hapi/boom": "^9.1.4",
     "@napi-rs/canvas": "^1.2.1",
-    "@whiskeysockets/baileys": "npm:@itsukichan/baileys@7.3.2",
+    "@whiskeysockets/baileys": "npm:junexbaileys@1.4.8",
     "adm-zip": "^0.6.1",
     "awesome-phonenumber": "^5.9.0",
     "axios": "^1.22.0",
