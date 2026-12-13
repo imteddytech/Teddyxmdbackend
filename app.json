@@ -17,6 +17,7 @@
       "url": "https://github.com/heroku/heroku-buildpack-nodejs.git"
     }
   ],
+  "addons": ["heroku-postgresql"],
   "formation": {
     "web": {
       "quantity": 1,

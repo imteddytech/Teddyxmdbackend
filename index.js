@@ -1609,8 +1609,9 @@ function attachTeddyConnectionHandler(sock, state) {
                         authSource: 'file auth (./session)',
                         remoteLabel: (() => {
                             const st = (() => { try { return teddyDatabase.getRemoteStatus() } catch (_) { return null } })()
-                            if (!st?.configured) return 'SQLite only'
-                            return st.available ? `${st.name} · connected` : `${st.name} · offline`
+                            if (!st?.configured) return 'SQLite only (PostgreSQL not set)'
+                            const nm = st.name === 'postgres' ? 'PostgreSQL' : st.name === 'mongo' ? 'MongoDB' : st.name
+                            return st.available ? `${nm} · connected (primary)` : `${nm} · offline → SQLite fallback`
                         })(),
 
                         signalKeysLabel: 'multi-file',
@@ -2589,25 +2590,34 @@ async function main() {
           + '    (Old way still works: PN=<your number> in .env)', 'yellow')
     }
 
-    // Optional remote mirror. No URL configured means the local no-op adapter and
-    // SQLite stays the only store; otherwise Postgres/Mongo come up here and any
-    // scoped rows are pulled back into SQLite before the socket opens.
+    // Database selection. PostgreSQL (DATABASE_URL / POSTGRES_URL) is the primary
+    // database; SQLite is the local cache and the automatic fallback. Whatever
+    // happens, one clear line says which one the bot is running on.
     try {
         await teddyDatabase.initRemoteStore()
         const remote = teddyDatabase.getRemoteStatus()
-        if (remote.configured) {
-            if (remote.available) {
-                log(`[ DB ] ${remote.name} mirror connected.`, 'green')
-                const restored = await teddyDatabase.restoreFromRemote()
-                if (restored.restored > 0) {
-                    log(`[ DB ] Restored ${restored.restored} records from the ${remote.name} mirror.`, 'green')
-                }
+        const dbLabel = remote.name === 'postgres' ? 'PostgreSQL' : remote.name === 'mongo' ? 'MongoDB' : remote.name
+        const sqliteDriver = teddyDatabase.getSqliteDriver?.() || 'sqlite'
+        if (remote.configured && remote.available) {
+            log(`[ DB ] ✅ ${dbLabel} connected — primary database.`, 'green')
+            const restored = await teddyDatabase.restoreFromRemote({ primary: true })
+            if (restored.skipped) {
+                log(`[ DB ] ⚠️  ${dbLabel} sync skipped (${restored.skipped}) — settings come from local SQLite.`, 'yellow')
             } else {
-                log(`[ DB ] ${remote.name} mirror unavailable (${remote.lastError || 'unknown'}) — continuing on SQLite.`, 'yellow')
+                if (restored.restored > 0) log(`[ DB ] ✅ Loaded ${restored.restored} saved record(s) from ${dbLabel}.`, 'green')
+                if (restored.seeded > 0) log(`[ DB ] ✅ Uploaded ${restored.seeded} local record(s) to ${dbLabel}.`, 'green')
+                if (restored.pending > 0) log(`[ DB ] ⚠️  ${restored.pending} change(s) are still queued for ${dbLabel}; they will be retried.`, 'yellow')
             }
+            log(`[ DB ] 💾 SQLite (${sqliteDriver}) is the local cache; all settings are saved to ${dbLabel}.`, 'cyan')
+        } else if (remote.configured) {
+            log(`[ DB ] ❌ ${dbLabel} connection failed: ${remote.lastError || 'unknown error'}`, 'red')
+            log(`[ DB ] ⚠️  FALLBACK: connected to SQLite (${sqliteDriver}) — ${dbLabel} is not reachable.`, 'yellow')
+            log(`[ DB ] Settings save locally now and sync to ${dbLabel} automatically once it is back.`, 'yellow')
+        } else {
+            log(`[ DB ] ⚠️  No DATABASE_URL set — connected to SQLite (${sqliteDriver}) only.`, 'yellow')
         }
     } catch (error) {
-        log(`[ DB ] Remote mirror skipped: ${error.message}`, 'yellow')
+        log(`[ DB ] Remote database skipped: ${error.message} — continuing on SQLite.`, 'yellow')
     }
 
     // One-time conversion of old Teddy database identity/settings to TEDDY-XMD-ULTRA.

@@ -15,7 +15,7 @@ module.exports = {
   aliases: ['antivv', 'antiviewonce', 'antivo'],
   category: 'owner',
   ownerOnly: true,
-  description: 'Automatically send detected view-once media to the owner or source chat',
+  description: 'Automatically send detected view-once media to the connected account chat or the source chat',
   usage: USAGE,
 
   async execute(_sock, _msg, args = [], extra = {}) {
@@ -36,7 +36,7 @@ module.exports = {
       if (action === 'private' || action === 'public') {
         setDeliveryMode(action);
         setAutoViewOnceEnabled(true);
-        const destination = action === 'private' ? "the owner's DM" : 'the same chat';
+        const destination = action === 'private' ? "your own chat (the connected account)" : 'the same chat';
         return extra.reply(`✅ Auto view-once is *ON*; detected media will be sent to ${destination}.`);
       }
 

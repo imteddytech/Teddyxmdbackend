@@ -457,7 +457,13 @@ async function processRemoteSyncQueue(reason = 'scheduled') {
         continue;
       }
 
-      if (!status.available || typeof adapter?.[row.method] !== 'function') {
+      if (!remoteStore.supports(row.method)) {
+        remove.run(row.id);
+        summary.failed += 1;
+        continue;
+      }
+
+      if (!status.available) {
         const attempts = Number(row.attempts || 0) + 1;
         defer.run(attempts, Date.now() + remoteRetryDelay(attempts), 'adapter-unavailable', Date.now(), row.id);
         summary.deferred += 1;
@@ -465,8 +471,8 @@ async function processRemoteSyncQueue(reason = 'scheduled') {
       }
 
       try {
-        const result = await adapter[row.method](...args);
-        if (result === null || result === false) throw new Error('remote-operation-failed');
+        // apply() throws on failure, so a row is only removed once PostgreSQL has it.
+        await remoteStore.apply(row.method, args);
         remove.run(row.id);
         summary.succeeded += 1;
       } catch (error) {
@@ -489,6 +495,46 @@ async function processRemoteSyncQueue(reason = 'scheduled') {
     remoteSyncRunning = false;
   }
 }
+
+// Per-message caches with a 24h TTL are not worth parking in SQLite while the
+// remote is down; everything else (settings, groups, users, ...) is queued.
+function shouldQueueRemoteWrite(method, args) {
+  if (method === 'mirrorAntideleteMessage' || method === 'mirrorAntideleteStatus') return false;
+  if (method === 'deleteAntideleteMessage' || method === 'deleteAntideleteStatus') return false;
+  if (method === 'mirrorKV' && args[0] === 'runtime_telemetry') return false;
+  return true;
+}
+
+// Replay everything waiting in the queue now (ignoring backoff timers), until
+// it is empty or a pass makes no progress. Returns how many rows are left.
+async function flushRemoteSyncQueue(reason = 'flush') {
+  if (!db) return 0;
+  try {
+    db.prepare('UPDATE remote_sync_queue SET next_attempt_at = ?').run(Date.now());
+  } catch (_) {}
+  for (let pass = 0; pass < 200; pass += 1) {
+    // A scheduled run may be mid-flight; wait for it instead of skipping.
+    while (remoteSyncRunning) await new Promise((resolve) => setTimeout(resolve, 50));
+    const summary = await processRemoteSyncQueue(reason);
+    if (!summary || summary.processed === 0 || summary.succeeded === 0) break;
+  }
+  return getRemoteSyncQueueStats().pending;
+}
+
+// Wire the remote store to the persistent queue: a write PostgreSQL could not
+// take is saved in SQLite and retried, instead of being lost.
+remoteStore.setHooks({
+  onFailure: (adapterName, method, args, error) => {
+    if (shuttingDown || !shouldQueueRemoteWrite(method, args)) return;
+    enqueueRemoteSync(adapterName, method, args, error);
+  },
+  // PostgreSQL came back after the bot had already started (it was down at boot,
+  // or dropped mid-run). SQLite was the live store meanwhile, so local data wins:
+  // push the queue and anything the remote lacks, then pull what we lack.
+  onRestored: () => {
+    void handleRemoteRestored();
+  },
+});
 
 function getRemoteSyncQueueStats() {
   if (!db) return { pending: 0, due: 0, oldestAt: null, lastRun: lastRemoteSync };
@@ -2714,7 +2760,7 @@ function hasLocalBotSetting(key) {
   return Boolean(stmts.getBotSetting.get(key));
 }
 
-function applyRemoteRow(namespace, key, value) {
+function applyRemoteRow(namespace, key, value, options = {}) {
   const NS = remoteStore.NS;
   if (!db) return false;
   switch (namespace) {
@@ -2728,10 +2774,23 @@ function applyRemoteRow(namespace, key, value) {
     // So: only seed a row the local database does not have yet. An existing
     // local value always wins. A genuinely lost database still restores,
     // because there is nothing local to protect.
-    case NS.botSetting:
+    //
+    // Exception: at boot, with PostgreSQL connected and nothing left in the
+    // retry queue (options.primary), PostgreSQL is the source of truth. Every
+    // local change has already been pushed by then, so a differing value in
+    // PostgreSQL is newer (for example set from another deployment of this bot).
+    case NS.botSetting: {
+      if (options.primary) {
+        const existing = stmts.getBotSetting.get(key);
+        const incoming = serial(value);
+        if (existing && existing.value === incoming) return false;
+        stmts.setBotSetting.run(key, incoming);
+        return true;
+      }
       if (hasLocalBotSetting(key)) return false;
       stmts.setBotSetting.run(key, serial(value));
       return true;
+    }
     case NS.groupSettings:
       stmts.upsertGroupSettings.run(key, serial(value));
       return true;
@@ -2818,29 +2877,129 @@ function getRemoteStatus() {
   return remoteStore.getRemoteStatus();
 }
 
-// Pull whatever the remote holds into the local SQLite store, without
-// overwriting rows that already exist locally.
-async function restoreFromRemote() {
+// Push every local row the remote does not have yet. `seen` holds the
+// "namespace<US>key" pairs the remote already returned. This is what moves an
+// existing SQLite install onto PostgreSQL the first time it connects, and what
+// uploads settings made while PostgreSQL was down.
+function seedRemoteFromLocal(seen) {
+  const NS = remoteStore.NS;
+  const has = (namespace, key) => seen.has(`${namespace}\u0002${key}`);
+  const seeded = { botSettings: 0, groups: 0, moderators: 0, mutedUsers: 0, users: 0, warnings: 0, kv: 0 };
+  if (!db) return { total: 0, ...seeded };
+
+  try {
+    for (const [key, value] of Object.entries(getStoredBotSettings())) {
+      if (has(NS.botSetting, key)) continue;
+      mirrorRemote('mirrorBotSetting', key, value);
+      seeded.botSettings += 1;
+    }
+  } catch (_) {}
+  try {
+    for (const row of db.prepare('SELECT group_id, settings FROM groups').all()) {
+      if (has(NS.groupSettings, row.group_id)) continue;
+      mirrorRemote('mirrorGroupSettings', row.group_id, parse(row.settings, {}));
+      seeded.groups += 1;
+    }
+  } catch (_) {}
+  try {
+    for (const row of stmts.getModerators.all()) {
+      if (has(NS.moderator, row.user_id)) continue;
+      mirrorRemote('mirrorModerator', row.user_id, true);
+      seeded.moderators += 1;
+    }
+  } catch (_) {}
+  try {
+    for (const row of db.prepare('SELECT group_id, user_id FROM muted_users').all()) {
+      if (has(NS.mutedUser, remoteStore.compositeKey(row.group_id, row.user_id))) continue;
+      mirrorRemote('mirrorMutedUser', row.group_id, row.user_id, true);
+      seeded.mutedUsers += 1;
+    }
+  } catch (_) {}
+  try {
+    for (const row of db.prepare('SELECT user_id, data FROM users').all()) {
+      if (has(NS.user, row.user_id)) continue;
+      mirrorRemote('mirrorUser', row.user_id, parse(row.data, {}));
+      seeded.users += 1;
+    }
+  } catch (_) {}
+  try {
+    for (const row of db.prepare('SELECT group_id, user_id, count, entries FROM warnings').all()) {
+      if (has(NS.warning, remoteStore.compositeKey(row.group_id, row.user_id))) continue;
+      mirrorRemote('mirrorWarning', row.group_id, row.user_id, { count: row.count, entries: parse(row.entries, []) });
+      seeded.warnings += 1;
+    }
+  } catch (_) {}
+  try {
+    for (const row of db.prepare("SELECT namespace, key, value FROM kv_store WHERE namespace != 'runtime_telemetry'").all()) {
+      if (has(`${NS.kv}:${row.namespace}`, row.key)) continue;
+      mirrorRemote('mirrorKV', row.namespace, row.key, parse(row.value));
+      seeded.kv += 1;
+    }
+  } catch (_) {}
+
+  const total = Object.values(seeded).reduce((sum, count) => sum + count, 0);
+  return { total, ...seeded };
+}
+
+// Pull whatever the remote holds into the local SQLite store.
+//
+// options.primary (boot, PostgreSQL connected): PostgreSQL is the source of
+// truth. Pending local writes are replayed first so nothing newer is lost, then
+// PostgreSQL's values replace local ones, and local rows PostgreSQL has never
+// seen are uploaded to it. If the replay cannot finish, this falls back to the
+// safe behaviour below instead of risking an older PostgreSQL value winning.
+//
+// Without options.primary, rows that already exist locally are not overwritten.
+async function restoreFromRemote(options = {}) {
   const adapter = getRemoteAdapter();
   if (!adapter) {
     return { restored: 0, skipped: 'no-remote-adapter' };
   }
+
+  let primary = Boolean(options.primary);
+  let pending = 0;
+  if (primary) {
+    pending = await flushRemoteSyncQueue('pre-restore');
+    if (pending > 0) primary = false;
+  }
+
   let restored = 0;
+  let read = 0;
+  const seen = new Set();
   try {
-    const result = await adapter.restoreIntoLocal((namespace, key, value) => {
+    await adapter.restoreIntoLocal((namespace, key, value) => {
+      read += 1;
+      seen.add(`${namespace}\u0002${key}`);
       try {
-        if (applyRemoteRow(namespace, key, value)) restored += 1;
+        if (applyRemoteRow(namespace, key, value, { primary })) restored += 1;
       } catch (_) { /* skip individual rows */ }
     });
-    if (result?.restored) restored = result.restored;
   } catch (error) {
-    return { restored, skipped: error?.message || 'restore-failed' };
+    return { restored, read, skipped: error?.message || 'restore-failed' };
   }
   // Rows are written directly into SQLite, bypassing the setters, so any cached
   // value may now be stale.
   clearBotSettingsCache();
   if (restored > 0) requestBackup('remote-restore');
-  return { restored };
+
+  const seeded = options.seed === false ? { total: 0 } : seedRemoteFromLocal(seen);
+  return { restored, read, seeded: seeded.total, primary, pending };
+}
+
+// PostgreSQL reconnected while the bot was running (or after it booted without
+// it). Local SQLite was authoritative during the outage.
+async function handleRemoteRestored() {
+  try {
+    const left = await flushRemoteSyncQueue('reconnect');
+    const result = await restoreFromRemote({ primary: false });
+    const parts = [];
+    if (result.seeded) parts.push(`${result.seeded} local record(s) uploaded`);
+    if (result.restored) parts.push(`${result.restored} record(s) pulled`);
+    if (left) parts.push(`${left} change(s) still queued`);
+    console.log(`\x1b[34m\x1b[1m[ TEDDYX ULTRA ]\x1b[0m \x1b[32m[ DB ] ✅ PostgreSQL in sync${parts.length ? ` — ${parts.join(', ')}` : ''}.\x1b[0m`);
+  } catch (error) {
+    console.warn(`[DB] Resync after reconnect failed: ${error.message}`);
+  }
 }
 
 async function restoreFromPostgres() {
@@ -2969,7 +3128,7 @@ module.exports = {
   runIntegrityCheck, getDatabaseHealth, createBackup: () => createAtomicBackup('manual'), flushBackup, shutdownDatabase, markDatabaseDirty,
   describeBackupFreshness,
   runDatabaseMaintenance, vacuumDatabase, pruneAntideleteData,
-  processRemoteSyncQueue, getRemoteSyncQueueStats,
+  processRemoteSyncQueue, flushRemoteSyncQueue, getRemoteSyncQueueStats, getSqliteDriver: () => dbDriver,
   restoreFromPostgres, restoreFromMongo, restoreFromRemote, initRemoteStore, getRemoteStatus, backfillRemote,
   __applyRemoteRow: applyRemoteRow, // test seam: proves local-wins on restore
   resetDatabase,

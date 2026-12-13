@@ -9,10 +9,15 @@
  *
  * Selection order (first configured URL wins):
  *
- *   MONGO_URL      -> MongoDB
- *   POSTGRES_URL   -> PostgreSQL
+ *   POSTGRES_URL / DATABASE_URL / HEROKU_POSTGRESQL_*_URL -> PostgreSQL (primary)
+ *   MONGO_URL / MONGODB_URI                               -> MongoDB
  *   DB_URL         -> SQLite file *path* (no remote mirroring; local only)
- *   (nothing)      -> local only
+ *   (nothing)      -> SQLite only
+ *
+ * PostgreSQL is the primary database. SQLite stays as the local cache and as
+ * the automatic fallback: if PostgreSQL is unreachable the bot keeps running on
+ * SQLite, failed writes are queued, and a background health check reconnects
+ * and replays them as soon as PostgreSQL is back.
  *
  * Every backend implements the same adapter interface, so the rest of the bot
  * never learns which one is active:
@@ -125,12 +130,48 @@ function createLocalAdapter() {
 // PostgreSQL
 // ─────────────────────────────────────────────────────────────────────────────
 
+const HEALTH_CHECK_MS = Number(process.env.REMOTE_STORE_HEALTH_MS) || 20000;
+
+// Colored console line in the same "[ DB ]" style the startup report uses.
+function dbLog(message, color = 'cyan') {
+    const codes = { green: 32, yellow: 33, red: 31, cyan: 36, gray: 90 };
+    const code = codes[color] || 36;
+    console.log(`\x1b[34m\x1b[1m[ TEDDYX ULTRA ]\x1b[0m \x1b[${code}m${message}\x1b[0m`);
+}
+
+// Never put the connection string (it holds the password) in a message.
+function describeError(error) {
+    const message = String(error?.message || error || 'connection failed').replace(/\s+/g, ' ').trim();
+    const code = error?.code && !message.includes(error.code) ? `${error.code}: ` : '';
+    return `${code}${message}`.slice(0, 200);
+}
+
+// TLS first (Heroku/Render/Neon/Supabase require it), then plain TCP for local
+// or self-hosted servers that do not speak TLS.
+function postgresSslAttempts(url) {
+    const raw = String(url || '');
+    let host = '';
+    try { host = new URL(raw).hostname; } catch (_) { /* keep empty */ }
+    const isLocal = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(host);
+    const forcedOff = /[?&]sslmode=disable/i.test(raw)
+        || /^(disable|off|false|0)$/i.test(String(process.env.PGSSLMODE || process.env.DATABASE_SSL || ''));
+    if (forcedOff || isLocal) return [false];
+    return [{ rejectUnauthorized: false }, false];
+}
+
 function createPostgresAdapter(url) {
     let Pool = null;
     let pool = null;
     let available = false;
     let lastError = null;
+    let monitor = null;
+    let checking = false;
+    let checkScheduled = false;
+    let handlers = {};
     const botId = () => global.__REMOTE_BOT_ID__ || 'default';
+    // We choose TLS ourselves (see postgresSslAttempts); a sslmode in the URL
+    // would override that choice inside pg.
+    const cleanUrl = String(url).replace(/([?&])sslmode=[^&]*&?/i, '$1').replace(/[?&]$/, '');
 
     const SCHEMA = `
         CREATE TABLE IF NOT EXISTS bot_data (
@@ -144,6 +185,73 @@ function createPostgresAdapter(url) {
         CREATE INDEX IF NOT EXISTS bot_data_namespace_idx ON bot_data (bot_id, namespace);
     `;
 
+    async function connect() {
+        let failure = null;
+        for (const ssl of postgresSslAttempts(url)) {
+            const candidate = new Pool({
+                connectionString: cleanUrl,
+                ...(ssl ? { ssl } : {}),
+                connectionTimeoutMillis: DEFAULT_TIMEOUT_MS,
+                query_timeout: DEFAULT_TIMEOUT_MS,
+                idleTimeoutMillis: 30000,
+                keepAlive: true,
+                max: 4,
+            });
+            // An idle client dying (server restart, network drop) emits 'error' on
+            // the pool; unhandled, it would crash the whole bot.
+            candidate.on('error', (error) => {
+                lastError = describeError(error);
+                scheduleCheck();
+            });
+            try {
+                await candidate.query(SCHEMA);
+                pool = candidate;
+                return;
+            } catch (error) {
+                failure = error;
+                try { await candidate.end(); } catch (_) { /* ignore */ }
+                // Only retry without TLS when the server says it has none.
+                if (!/ssl|tls/i.test(String(error?.message || ''))) break;
+            }
+        }
+        throw failure || new Error('connection failed');
+    }
+
+    function emit(event, detail) {
+        try { handlers[event]?.(detail); } catch (_) { /* a listener must never break the adapter */ }
+    }
+
+    // One health probe: flips availability and announces every transition.
+    async function check() {
+        if (checking || !Pool) return available;
+        checking = true;
+        try {
+            if (!pool) await connect();
+            else await pool.query(available ? 'SELECT 1' : SCHEMA);
+            if (!available) {
+                available = true;
+                lastError = null;
+                emit('restored');
+            }
+        } catch (error) {
+            lastError = describeError(error);
+            if (available) {
+                available = false;
+                emit('lost', lastError);
+            }
+        } finally {
+            checking = false;
+        }
+        return available;
+    }
+
+    function scheduleCheck() {
+        if (checkScheduled) return;
+        checkScheduled = true;
+        const timer = setTimeout(() => { checkScheduled = false; void check(); }, 250);
+        timer.unref?.();
+    }
+
     return {
         name: 'postgres',
 
@@ -155,23 +263,31 @@ function createPostgresAdapter(url) {
                 return false;
             }
             try {
-                // Heroku Postgres requires TLS. Heroku does not provide a CA
-                // bundle to the bot process, so accept the provider certificate.
-                pool = new Pool({
-                    connectionString: url,
-                    ssl: { rejectUnauthorized: false },
-                    connectionTimeoutMillis: DEFAULT_TIMEOUT_MS,
-                    max: 4,
-                });
-                await pool.query(SCHEMA);
+                await connect();
                 available = true;
                 lastError = null;
                 return true;
             } catch (error) {
-                lastError = error?.message || 'connection failed';
+                lastError = describeError(error);
                 available = false;
                 return false;
             }
+        },
+
+        subscribe(next) { handlers = next || {}; },
+
+        // Keep probing. While PostgreSQL is down this is what notices it is back
+        // (also when it was already down at boot and the bot started on SQLite).
+        startMonitor(intervalMs = HEALTH_CHECK_MS) {
+            if (monitor) clearInterval(monitor);
+            monitor = setInterval(() => { void check(); }, intervalMs);
+            monitor.unref?.();
+        },
+
+        // A failed write is the earliest sign of a dropped connection.
+        noteFailure(error) {
+            lastError = describeError(error);
+            scheduleCheck();
         },
 
         getStatus() {
@@ -179,6 +295,8 @@ function createPostgresAdapter(url) {
         },
 
         async close() {
+            if (monitor) clearInterval(monitor);
+            monitor = null;
             try { await pool?.end(); } catch (_) {}
             pool = null;
             available = false;
@@ -359,9 +477,23 @@ function createMongoAdapter(url) {
 
 let activeAdapter = null;
 
+// database.js registers these: failed writes go to its persistent retry queue,
+// and a reconnect triggers a flush of that queue.
+const hooks = { onFailure: null, onLost: null, onRestored: null };
+
+function setHooks(next = {}) {
+    Object.assign(hooks, next);
+}
+
+const labelFor = (name) => (name === 'postgres' ? 'PostgreSQL' : name === 'mongo' ? 'MongoDB' : name);
+
 /**
  * Pick a backend from the environment. Safe to call more than once; the first
- * successful init is cached.
+ * call is cached.
+ *
+ * PostgreSQL is the primary database, so a Postgres URL always wins over Mongo.
+ * If it cannot connect the adapter is still kept (status: unavailable) and its
+ * health monitor keeps retrying; the bot runs on SQLite in the meantime.
  *
  * DB_URL is a *path* to a SQLite file, which is the local store already, so it
  * intentionally does not create a remote adapter.
@@ -370,39 +502,42 @@ async function initRemoteStore() {
     if (activeAdapter) return activeAdapter;
 
     const mongoUrl = process.env.MONGO_URL || process.env.MONGODB_URI || '';
-    const postgresUrl = process.env.POSTGRES_URL || '';
     const databaseUrl = process.env.DATABASE_URL || '';
+    const isPostgresUrl = (value) => /^postgres(ql)?:\/\//i.test(String(value || ''));
     const herokuPostgresUrl = Object.keys(process.env)
         .filter((key) => /^HEROKU_POSTGRESQL_.+_URL$/i.test(key))
         .map((key) => process.env[key])
-        .find((value) => /^postgres(ql)?:\/\//i.test(String(value || ''))) || '';
+        .find(isPostgresUrl) || '';
+    // POSTGRES_URL, then the standard DATABASE_URL that Heroku/Render set, then
+    // the attachment-specific Heroku variable used by older apps.
+    const postgresUrl = [process.env.POSTGRES_URL, databaseUrl, herokuPostgresUrl].find(isPostgresUrl) || '';
 
-    const candidates = [];
-    if (mongoUrl) candidates.push(['mongo', mongoUrl]);
-    if (postgresUrl) candidates.push(['postgres', postgresUrl]);
-    // Heroku normally exposes DATABASE_URL; older apps may expose the
-    // attachment-specific HEROKU_POSTGRESQL_*_URL variable instead.
-    const selectedPostgresUrl = postgresUrl || databaseUrl || herokuPostgresUrl;
-    if (!postgresUrl && !mongoUrl && /^postgres(ql)?:\/\//i.test(selectedPostgresUrl)) {
-        candidates.push(['postgres', selectedPostgresUrl]);
-    }
-    if (!mongoUrl && /^mongodb(\+srv)?:\/\//i.test(databaseUrl)) {
-        candidates.push(['mongo', databaseUrl]);
-    }
+    let adapter = null;
+    if (postgresUrl) adapter = createPostgresAdapter(postgresUrl);
+    else if (mongoUrl) adapter = createMongoAdapter(mongoUrl);
+    else if (/^mongodb(\+srv)?:\/\//i.test(databaseUrl)) adapter = createMongoAdapter(databaseUrl);
 
-    for (const [kind, url] of candidates) {
-        const adapter = kind === 'mongo' ? createMongoAdapter(url) : createPostgresAdapter(url);
-        const ok = await adapter.init();
-        if (ok) {
-            activeAdapter = adapter;
-            return activeAdapter;
-        }
-        // Remember the failure so /health can report it, then try the next one.
-        activeAdapter = adapter;
-        break;
+    if (!adapter) {
+        activeAdapter = createLocalAdapter();
+        return activeAdapter;
     }
 
-    if (!activeAdapter) activeAdapter = createLocalAdapter();
+    await adapter.init();
+    activeAdapter = adapter;
+
+    // Announce later connection changes on the console, and let database.js
+    // react (replay queued writes). Only the Postgres adapter emits these.
+    adapter.subscribe?.({
+        lost: (reason) => {
+            dbLog(`[ DB ] ⚠️  ${labelFor(adapter.name)} connection lost (${reason}) — running on SQLite fallback, changes are queued.`, 'yellow');
+            try { hooks.onLost?.(reason); } catch (_) {}
+        },
+        restored: () => {
+            dbLog(`[ DB ] ✅ ${labelFor(adapter.name)} reconnected — syncing queued changes.`, 'green');
+            try { hooks.onRestored?.(); } catch (_) {}
+        },
+    });
+    adapter.startMonitor?.();
     return activeAdapter;
 }
 
@@ -418,64 +553,103 @@ function getRemoteStatus() {
 // Mirror dispatch — maps the method names used by database.js onto the adapter
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Build the adapter call for one mirror method. Returns null for a method this
+// module does not know. The returned function is lazy: arguments are read only
+// when it runs, so it is safe to call with placeholders just to test support.
+function buildOperation(adapter, method, args) {
+    switch (method) {
+        case 'mirrorBotSetting':
+            return () => adapter.put(NS.botSetting, String(args[0]), args[1]);
+        case 'mirrorGroupSettings':
+            return () => adapter.put(NS.groupSettings, String(args[0]), args[1]);
+        case 'mirrorGroupStat':
+            return () => adapter.put(NS.groupStat, compositeKey(args[0], args[1]), args[2]);
+        case 'mirrorUser':
+            return () => adapter.put(NS.user, String(args[0]), args[1]);
+        case 'mirrorWarning':
+            return () => adapter.put(NS.warning, compositeKey(args[0], args[1]), args[2]);
+        case 'mirrorModerator':
+            return () => adapter.put(NS.moderator, String(args[0]), Boolean(args[1]));
+        case 'mirrorMutedUser':
+            return () => adapter.put(NS.mutedUser, compositeKey(args[0], args[1]), Boolean(args[2]));
+        case 'mirrorKV':
+            return () => adapter.put(`${NS.kv}:${args[0]}`, String(args[1]), args[2]);
+        case 'deleteKV':
+            return () => adapter.del(`${NS.kv}:${args[0]}`, String(args[1]));
+        case 'mirrorAntideleteMessage':
+            return () => adapter.put(NS.antideleteMessage, compositeKey(args[0], args[1]), {
+                payload: args[2],
+                storedAt: args[3],
+            });
+        case 'deleteAntideleteMessage':
+            return () => adapter.del(NS.antideleteMessage, compositeKey(args[0], args[1]));
+        case 'mirrorAntideleteStatus':
+            return () => adapter.put(NS.antideleteStatus, String(args[0]), {
+                payload: args[1],
+                storedAt: args[2],
+            });
+        case 'deleteAntideleteStatus':
+            return () => adapter.del(NS.antideleteStatus, String(args[0]));
+        case 'mirrorLidMap':
+            return () => adapter.put(NS.lidMap, compositeKey(args[0], args[1]), {
+                value: args[2],
+                updatedAt: args[3],
+            });
+        case 'mirrorProfile':
+            return () => adapter.put(NS.profile, compositeKey(args[0], args[1]), args[2]);
+        default:
+            return null;
+    }
+}
+
+function supports(method) {
+    return buildOperation(null, method, []) !== null;
+}
+
 /**
- * Every mirror call in database.js funnels through here.
- * Returns false when there is nothing configured, so the caller can skip work.
+ * Run one mirror operation and wait for it. Throws when the backend is down or
+ * the write fails, so callers (the retry queue) can tell success from failure.
+ */
+async function apply(method, args) {
+    const adapter = getRemoteStore();
+    const status = adapter.getStatus();
+    if (!status.configured) return false;
+    if (!status.available) throw new Error('adapter-unavailable');
+    const operation = buildOperation(adapter, method, args);
+    if (!operation) return false;
+    const result = await operation();
+    if (result === false || result === null) throw new Error('remote-operation-failed');
+    return result;
+}
+
+/**
+ * Every mirror call in database.js funnels through here (fire-and-forget).
+ * Returns false when nothing is configured, so the caller can skip work.
+ * A write that cannot be delivered is handed to the failure hook, which parks
+ * it in the persistent retry queue instead of dropping it.
  */
 function mirror(method, ...args) {
     const adapter = getRemoteStore();
-    if (!adapter.getStatus().available) return false;
+    const status = adapter.getStatus();
+    if (!status.configured) return false;
+    if (!supports(method)) return false;
 
-    const run = (promiseFactory) => {
-        Promise.resolve()
-            .then(promiseFactory)
-            .catch(() => { /* the queue in database.js owns retries */ });
-        return true;
+    const fail = (reason) => {
+        try { hooks.onFailure?.(adapter.name, method, args, reason); } catch (_) {}
     };
 
-    switch (method) {
-        case 'mirrorBotSetting':
-            return run(() => adapter.put(NS.botSetting, String(args[0]), args[1]));
-        case 'mirrorGroupSettings':
-            return run(() => adapter.put(NS.groupSettings, String(args[0]), args[1]));
-        case 'mirrorGroupStat':
-            return run(() => adapter.put(NS.groupStat, compositeKey(args[0], args[1]), args[2]));
-        case 'mirrorUser':
-            return run(() => adapter.put(NS.user, String(args[0]), args[1]));
-        case 'mirrorWarning':
-            return run(() => adapter.put(NS.warning, compositeKey(args[0], args[1]), args[2]));
-        case 'mirrorModerator':
-            return run(() => adapter.put(NS.moderator, String(args[0]), Boolean(args[1])));
-        case 'mirrorMutedUser':
-            return run(() => adapter.put(NS.mutedUser, compositeKey(args[0], args[1]), Boolean(args[2])));
-        case 'mirrorKV':
-            return run(() => adapter.put(`${NS.kv}:${args[0]}`, String(args[1]), args[2]));
-        case 'deleteKV':
-            return run(() => adapter.del(`${NS.kv}:${args[0]}`, String(args[1])));
-        case 'mirrorAntideleteMessage':
-            return run(() => adapter.put(NS.antideleteMessage, compositeKey(args[0], args[1]), {
-                payload: args[2],
-                storedAt: args[3],
-            }));
-        case 'deleteAntideleteMessage':
-            return run(() => adapter.del(NS.antideleteMessage, compositeKey(args[0], args[1])));
-        case 'mirrorAntideleteStatus':
-            return run(() => adapter.put(NS.antideleteStatus, String(args[0]), {
-                payload: args[1],
-                storedAt: args[2],
-            }));
-        case 'deleteAntideleteStatus':
-            return run(() => adapter.del(NS.antideleteStatus, String(args[0])));
-        case 'mirrorLidMap':
-            return run(() => adapter.put(NS.lidMap, compositeKey(args[0], args[1]), {
-                value: args[2],
-                updatedAt: args[3],
-            }));
-        case 'mirrorProfile':
-            return run(() => adapter.put(NS.profile, compositeKey(args[0], args[1]), args[2]));
-        default:
-            return false;
+    if (!status.available) {
+        fail('adapter-unavailable');
+        return false;
     }
+
+    Promise.resolve()
+        .then(() => apply(method, args))
+        .catch((error) => {
+            adapter.noteFailure?.(error);
+            fail(error?.message || 'remote-operation-error');
+        });
+    return true;
 }
 
 module.exports = {
@@ -486,6 +660,9 @@ module.exports = {
     getRemoteStore,
     getRemoteStatus,
     mirror,
+    apply,
+    supports,
+    setHooks,
     createPostgresAdapter,
     createMongoAdapter,
     createLocalAdapter,

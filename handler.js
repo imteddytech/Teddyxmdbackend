@@ -708,10 +708,15 @@ const handleMessage = async (sock, msg) => {
 
     if (getAutoViewOnceEnabled() && isViewOnceMessage(msg.message)) {
       const deliveryMode = getDeliveryMode();
-      const ownerNumber = database.getOwners()?.[0];
-      const ownerJid = ownerNumber ? `${String(ownerNumber).replace(/\D/g, '')}@s.whatsapp.net` : '';
+      // Private delivery goes to the account that is connected to the bot (the
+      // person who paired it), never to the configured owner list: that list
+      // defaults to the developer's number, so every deployment used to send
+      // other people's view-once media to the developer.
+      const connectedId = String(sock.user?.id || '');
+      const connectedNumber = connectedId.split('@')[0].split(':')[0].replace(/\D/g, '');
+      const ownerJid = connectedNumber ? `${connectedNumber}@s.whatsapp.net` : '';
       if (deliveryMode === 'private' && !ownerJid) {
-        console.warn('[autovv] Cannot deliver privately because no owner number is configured.');
+        console.warn('[autovv] Cannot deliver privately because the connected account is unknown.');
         return;
       }
       try {
