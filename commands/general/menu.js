@@ -11,6 +11,7 @@ const db = require('../../database');
 const MENU_SETTINGS_FILE = path.join(__dirname, '../../data/menuSettings.json');
 
 const detectPlatform = () => {
+  if (process.env['TEDDY-X-HOSTHOSTING']) return '🐻 TXH'; // deployed via Teddy-X-Host (checked before DYNO, since TXH runs on Heroku)
   if (process.env.JHP_PLATFORM) return "🚴 𝗝.𝗛.𝗣";
   if (process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID) return "🚉 Railway";
   if (process.env.DYNO) return "☁️ Heroku";

@@ -21,6 +21,7 @@ function formatUptime(ms) {
 }
 
 function detectPlatform() {
+  if (process.env['TEDDY-X-HOSTHOSTING']) return '🐻 TXH'; // deployed via Teddy-X-Host (checked before DYNO, since TXH runs on Heroku)
     if (process.env.HEROKU)                               return '☁️ Heroku';
     if (process.env.RAILWAY_STATIC_URL)                   return '🚉 Railway';
     if (process.env.RENDER)                               return '⚡ Render';
