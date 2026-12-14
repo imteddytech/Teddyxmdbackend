@@ -9,7 +9,7 @@ const os = require('os');
  * @returns {string} Platform name with emoji
  */
 function detectPlatform() {
-  if (process.env['TEDDY-X-HOSTHOSTING']) return '🐻 TXH'; // deployed via Teddy-X-Host (checked before DYNO, since TXH runs on Heroku)
+  if (require('../../utils/hostPlatform').isTXH()) return '🐻 TXH';
   if (process.env.JHP_PLATFORM) return "🚴 𝗝.𝗛.𝗣";
   if (process.env.DYNO) return '☁️ Heroku';
   if (process.env.RENDER) return '⚡ Render';
