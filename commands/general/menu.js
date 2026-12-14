@@ -11,7 +11,6 @@ const db = require('../../database');
 const MENU_SETTINGS_FILE = path.join(__dirname, '../../data/menuSettings.json');
 
 const detectPlatform = () => {
-  if (require('../../utils/hostPlatform').isTXH()) return '🐻 TXH';
   if (process.env.JHP_PLATFORM) return "🚴 𝗝.𝗛.𝗣";
   if (process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID) return "🚉 Railway";
   if (process.env.DYNO) return "☁️ Heroku";

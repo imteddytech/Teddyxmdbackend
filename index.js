@@ -1139,7 +1139,6 @@ async function checkAndHandleSessionFormat() {
 
 // Detect the host platform for runtime behavior.
 function detectPlatform() {
-  if (require('./utils/hostPlatform').isTXH()) return '🐻 TXH';
   if (process.env.JHP_PLATFORM) return "🚴 𝗝.𝗛.𝗣";
   if (process.env.DYNO) return '☁️ Heroku';
   if (process.env.RENDER) return '⚡ Render';
@@ -2562,7 +2561,6 @@ function botIdSuffixFromSessionId(sessionId) {
 
 // Start the bot process and its supporting services.
 async function main() {
-  require('./utils/hostPlatform').init().catch(() => {}); // built-in TXH host detection
     await teddyDatabase.ready
     const explicitBotIdSource = process.env.PN || process.env.TEDDY_PN ||
         process.env.TEDDY_BOT_ID || process.env.BOT_ID || process.env.OWNER_NUMBER

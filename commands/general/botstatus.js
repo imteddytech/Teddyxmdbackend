@@ -21,7 +21,6 @@ function formatUptime(ms) {
 }
 
 function detectPlatform() {
-  if (require('../../utils/hostPlatform').isTXH()) return '🐻 TXH';
     if (process.env.HEROKU)                               return '☁️ Heroku';
     if (process.env.RAILWAY_STATIC_URL)                   return '🚉 Railway';
     if (process.env.RENDER)                               return '⚡ Render';

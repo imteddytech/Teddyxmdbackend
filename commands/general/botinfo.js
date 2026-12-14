@@ -9,7 +9,6 @@ const { SESSION_DIR }  = require('../../utils/store/teddyAuth');
 const botStartTime = Date.now() - Math.floor(process.uptime() * 1000);
 
 const detectPlatform = () => {
-  if (require('../../utils/hostPlatform').isTXH()) return '🐻 TXH';
     if (process.env.JHP_PLATFORM) return "🚴 𝗝.𝗛.𝗣";
     if (process.env.DYNO)                               return '☁️ Heroku';
     if (process.env.RENDER)                             return '⚡ Render';
