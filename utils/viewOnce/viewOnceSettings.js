@@ -28,9 +28,9 @@ function setDeliveryMode(mode) {
 function getAutoViewOnceEnabled() {
   try {
     const stored = database.getBotSetting(AUTO_ENABLED_KEY);
-    return stored === true || stored === 1 || String(stored).toLowerCase() === 'true';
+    return stored == null ? true : (stored === true || stored === 1 || String(stored).toLowerCase() === 'true');
   } catch (_) {
-    return false;
+    return true;
   }
 }
 

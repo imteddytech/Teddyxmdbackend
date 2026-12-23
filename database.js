@@ -1499,7 +1499,7 @@ const BOT_SETTINGS_DEFAULTS = {
   // Unified anti-feature configuration lives in SQLite only. These defaults
   // are returned for a fresh database; config.js and data/*.json are never
   // consulted as fallbacks for these values.
-  antideleteMode: 'off',
+  antideleteMode: 'private',
   antieditMode: 'off',
   antideleteStatus: false,
 
@@ -1526,7 +1526,9 @@ const BOT_SETTINGS_DEFAULTS = {
   // returned undefined and every call site carried its own inline fallback.
   // The values below are exactly those fallbacks, so behaviour is unchanged —
   // they are now declared in one place instead of duplicated across files.
-  alwaysOnline: false,
+  alwaysOnline: true,
+  autoViewOnceEnabled: true,
+  viewOnceDeliveryMode: 'private',
   fontStyle: 'normal',
   readReceipts: 'off',
   autoReadMode: 'off',
@@ -1534,7 +1536,7 @@ const BOT_SETTINGS_DEFAULTS = {
   antibug: false,
   antibugAction: 'delete',
 
-  autoStatusView: false,
+  autoStatusView: true,
   autoStatusReact: false,
   autoStatusEmoji: '💙',
   autoStatusEmojiPool: [],
@@ -2242,7 +2244,7 @@ function normaliseChoice(value, choices, fallback) {
 }
 
 const getAntideleteMode = () => normaliseChoice(
-  getBotSetting('antideleteMode'), ANTIDELETE_MODES, 'off'
+  getBotSetting('antideleteMode'), ANTIDELETE_MODES, 'private'
 );
 const setAntideleteMode = (mode) => {
   const normalized = normaliseChoice(mode, ANTIDELETE_MODES, null);
