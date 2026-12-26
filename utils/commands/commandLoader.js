@@ -71,6 +71,8 @@ function loadCommands() {
       } catch (_) { return; }
 
       files.forEach(file => {
+        // Clones run on your server: no updating, restarting or cloning from them.
+        if (process.env.TEDDY_CLONE && ['botclone.js', 'update.js', 'restart.js', 'shutdown.js'].includes(file)) return;
         const fullPath = path.join(categoryPath, file);
         try {
           const exported = require(fullPath);

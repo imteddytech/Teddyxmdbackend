@@ -8,7 +8,7 @@ const os = require('os');
 const axios = require('axios');
 const db = require('../../database');
 
-const MENU_SETTINGS_FILE = path.join(__dirname, '../../data/menuSettings.json');
+const MENU_SETTINGS_FILE = path.join(process.env.TEDDY_DATA_DIR || path.join(__dirname, '../../data'), 'menuSettings.json');
 
 const detectPlatform = () => {
   if (process.env.JHP_PLATFORM) return "🚴 𝗝.𝗛.𝗣";
@@ -162,7 +162,7 @@ async function getThumbnail() {
     }
   } catch (_) {}
 
-  const customPath = path.join(__dirname, '../../data/custom_menu.jpg');
+  const customPath = path.join(process.env.TEDDY_DATA_DIR || path.join(__dirname, '../../data'), 'custom_menu.jpg');
   if (fs.existsSync(customPath)) {
     try { return fs.readFileSync(customPath); } catch (_) {}
   }

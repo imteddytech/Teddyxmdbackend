@@ -105,7 +105,7 @@ async function requestAndPrintPairingCode(sock, phoneNumber) {
             chalk.black(chalk.white(requestPairingCodeResult)),
         );
         printLog('success', 'Pairing code generated: ' + requestPairingCodeResult);
-        return true;
+        return requestPairingCodeResult || true;
     } catch (err) {
         printLog('error', 'Pairing code request failed: ' + err.message);
         return false;

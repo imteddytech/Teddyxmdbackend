@@ -30,3 +30,5 @@ yarn.lock
 
 # Build-only deps for .github/workflows/build.yml (installed in CI, never committed)
 .github/build/node_modules/
+
+clones/

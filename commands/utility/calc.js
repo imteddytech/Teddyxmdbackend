@@ -116,6 +116,12 @@ function evalExpr(expr) {
         .replace(/(\d+)\s*C\s*(\d+)/g, 'C($1,$2)')
         .replace(/(\d+)\s*P\s*(\d+)/g, 'P($1,$2)');
 
+    // Only maths may reach new Function(): no property access, strings or unknown names.
+    const names = e.replace(/\b\d+(\.\d+)?e[+-]?\d+/gi, '0').match(/[A-Za-z_$][\w$]*/g) || [];
+    if (/[\[\]{}'"`\\;=$]|\.(?!\d)/.test(e) || names.some((n) => !Object.hasOwn(MATH_FNS, n))) {
+        throw new Error('Only maths expressions are allowed');
+    }
+
     const fn = new Function(...Object.keys(MATH_FNS), `"use strict"; return (${e});`);
     return fn(...Object.values(MATH_FNS));
 }
@@ -376,7 +382,7 @@ function extractQuadCoeffs(expr) {
         b += (k === '' || k === '+') ? 1 : k === '-' ? -1 : parseFloat(k);
     }
     let rest = e.replace(/[+-]?\d*\.?\d*\*?x²/g,'').replace(/[+-]?\d*\.?\d*\*?x(?!²)/g,'').replace(/[()]/g,'');
-    try { c = rest ? parseFloat(Function(`"use strict";return(${rest})`)()) : 0; } catch { c = 0; }
+    try { c = rest ? parseFloat(evalExpr(rest)) : 0; } catch { c = 0; }
     return { a, b, c, isQuad };
 }
 
@@ -389,7 +395,7 @@ function solveLinear(expr, original) {
         b += (k===''||k==='+') ? 1 : k==='-' ? -1 : parseFloat(k);
     }
     let rest = e.replace(/[+-]?\d*\.?\d*\*?x/g,'').replace(/[()]/g,'');
-    try { c = rest ? parseFloat(Function(`"use strict";return(${rest})`)()) : 0; } catch { c = 0; }
+    try { c = rest ? parseFloat(evalExpr(rest)) : 0; } catch { c = 0; }
 
     if (b === 0) throw new Error('No variable found — enter as: 2x + 5 = 0');
     const x = -c / b;
@@ -465,7 +471,7 @@ function solveCubic(expr, original) {
         const k = m[1]; a1 += (k===''||k==='+') ? 1 : k==='-' ? -1 : parseFloat(k);
     }
     let rest = e.replace(/[+-]?\d*\.?\d*\*?x[³²]?/g,'').replace(/[()]/g,'');
-    try { a0 = rest ? parseFloat(Function(`"use strict";return(${rest})`)()) : 0; } catch { a0 = 0; }
+    try { a0 = rest ? parseFloat(evalExpr(rest)) : 0; } catch { a0 = 0; }
 
     const f  = x => a3*x**3 + a2*x**2 + a1*x + a0;
     const df = x => 3*a3*x**2 + 2*a2*x + a1;

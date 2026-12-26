@@ -23,7 +23,7 @@ const ALLOWED_ROOT_FILES = new Set(['index.js', 'handler.js', 'database.js', 'ob
 const ALLOWED_DIRS = new Set(['commands', 'utils', 'docs', 'test']);
 const SKIP_NAMES = new Set([
   'node_modules', '.git', '.github', '.env', '.env.local', '.env.production',
-  'sessions', 'session', 'auth_info', 'auth_info_baileys', 'store', 'data',
+  'clones', 'sessions', 'session', 'auth_info', 'auth_info_baileys', 'store', 'data',
   'logs', 'coverage', 'teddy.db', 'teddy.db-shm', 'teddy.db-wal',
   'package.json', 'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml',
   'config.js', 'app.json', 'Procfile'

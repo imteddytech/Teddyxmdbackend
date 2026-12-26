@@ -42,7 +42,7 @@ const EXIT_CODE = 44;
 const KILLS_AFTER_COMMAND = 2;
 /** Total kills per nuclear shutdown (command exit + re-kills). */
 const TOTAL_KILLS = KILLS_AFTER_COMMAND + 1;
-const STATE_FILE = path.join(__dirname, '..', 'database', 'shutdown-state.json');
+const STATE_FILE = path.join(process.env.TEDDY_DB_DIR || path.join(__dirname, '..', 'database'), 'shutdown-state.json');
 
 /**
  * Kill-path logger: synchronous write to stdout (fd 1) — the channel

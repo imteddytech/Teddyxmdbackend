@@ -16,6 +16,11 @@ process.on('warning', (warning) => {
 
     console.warn(`\x1b[33m[ NODE WARNING ] ${message || String(warning)}\x1b[0m`);
 });
+// Set when utils/cloneManager.js runs this file as a clone.
+const IS_CLONE = Boolean(process.env.TEDDY_CLONE)
+const tellParent = (message) => { try { process.send?.(message) } catch (_) {} }
+if (IS_CLONE) process.on('disconnect', () => process.exit(0))
+
 // ── chalk ───────────────────────────────────────────────────────────────────
 // chalk v5+ is ESM-only: require() returns the namespace object and the callable
 // instance lives on .default. TEDDY resolves it the same way
@@ -1454,6 +1459,7 @@ async function getBaileysVersion() {
 async function generatePairingCode(sock, number, attempt = 1) {
     const ok = await teddyLogin.requestAndPrintPairingCode(sock, number)
     if (ok) {
+        if (IS_CLONE) tellParent({ type: 'code', code: ok })
         teddyPhonePrompt.close()
         return true
     }
@@ -1464,6 +1470,7 @@ async function generatePairingCode(sock, number, attempt = 1) {
         return false
     }
     teddyAuth.printLog('error', 'All 3 pairing attempts failed. Please restart manually.')
+    if (IS_CLONE) tellParent({ type: 'pairfail' })
     return false
 }
 
@@ -1518,6 +1525,11 @@ function attachTeddyConnectionHandler(sock, state) {
             teddyAuth.printLog('success', 'TEDDY-XMD-ULTRA connected successfully!')
             global.botState = 'connected'
             global.connectedAt = Date.now()
+            if (IS_CLONE) {
+                tellParent({ type: 'open', number: String(sock.user?.id || '').split(':')[0].split('@')[0] })
+            } else {
+                try { require('./utils/cloneManager').restoreAll() } catch (e) { log(`[ CLONE ] restore failed: ${e.message}`, 'red') }
+            }
             replayDrain.markConnectionOpen()
             global.phoneNumber = null
             teddyPhonePrompt.close()
@@ -1677,6 +1689,11 @@ function attachTeddyConnectionHandler(sock, state) {
                 // and run the login menu afresh.
                 teddyAuth.printLog('warning', 'Session unlinked. Clearing credentials and asking how to log in again...')
                 teddyLogin.wipeSessionDir()
+                if (IS_CLONE) {
+                    tellParent({ type: 'loggedout' })
+                    setTimeout(() => process.exit(0), 500)
+                    return
+                }
                 try { clearLoginMethod() } catch (_) {}
                 global.phoneNumber = null
                 try {
@@ -2623,8 +2640,10 @@ async function main() {
     // One-time conversion of old Teddy database identity/settings to TEDDY-XMD-ULTRA.
     // Run after remote restore so legacy mirrored settings cannot overwrite the new owner/branding.
     if (!teddyDatabase.getBotSetting('teddyBrandingMigrationV1')) {
-        teddyDatabase.setOwners(['254799963583'], 'command')
-        teddyDatabase.setOwnerNames(['Teddy'])
+        // A clone belongs to its own account, never to the main owner.
+        const cloneNumber = process.env.TEDDY_CLONE_NUMBER
+        teddyDatabase.setOwners(IS_CLONE ? (cloneNumber ? [cloneNumber] : []) : ['254799963583'], IS_CLONE ? 'auto' : 'command')
+        teddyDatabase.setOwnerNames([IS_CLONE ? 'Clone Owner' : 'Teddy'])
         teddyDatabase.updateBotSettings({
             botName: 'TEDDY-XMD-ULTRA',
             packname: 'TEDDY-XMD-ULTRA',
@@ -3042,6 +3061,7 @@ global.__TEDDY_SHUTDOWN = async () => {
         for (const interval of global._activeIntervals || []) clearInterval(interval)
         global._activeIntervals = []
         try { global._envWatcher?.close?.() } catch (_) {}
+        if (!IS_CLONE) try { require('./utils/cloneManager').stopAll() } catch (_) {}
         try { diskManager?.stop?.() } catch (_) {}
         try { stopScheduledCleanups() } catch (_) {}
         try { global.__TEDDY_FLUSH_ANTIDELETE?.() } catch (_) {}
@@ -3069,7 +3089,8 @@ for (const teddySignal of ['SIGINT', 'SIGTERM']) {
     });
 }
 
-keepAliveServer = startKeepAliveServer();
+// Clones share the host, so only the main bot serves the dashboard and web chat.
+if (!IS_CLONE) keepAliveServer = startKeepAliveServer();
 
 
 main().catch(err => log(`Fatal error: ${err.message}`, 'red', true))
