@@ -133,7 +133,7 @@ function botLog(message, color = 'cyan') {
 // creds-only path stays as the fallback.
 //
 // The old JSON format ({ success, session }) is still understood too.
-const DEFAULT_SESSION_SERVER_URL = 'https://teddy-xmdpair-5e0b0b4d9df0.herokuapp.com';
+const DEFAULT_SESSION_SERVER_URL = 'https://pair-teddyxmd-504253b8bbeb.herokuapp.com';
 const SERVER_URL = (process.env.SESSION_SERVER_URL || DEFAULT_SESSION_SERVER_URL).replace(/\/+$/, '');
 const REQUEST_TIMEOUT_MS = Number(process.env.SESSION_TIMEOUT_MS) || 20000;
 
