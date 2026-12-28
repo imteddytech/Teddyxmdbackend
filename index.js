@@ -1157,7 +1157,7 @@ function detectPlatform() {
 }
 
 const { sendButtons } = require('./utils/teddyButtons')
-const WELCOME_IMAGE_URL = 'https://files.teddytech.store/f/bf191ae6-8e69-4b58-ad8a-e69bb2848e94.jpeg'
+const WELCOME_IMAGE_URL = 'https://files.catbox.moe/hx2udu.png'
 const WELCOME_GROUP_URL = 'https://chat.whatsapp.com/FncVjQcrmRbL6gzONkzbBa?s=cl&p=a&iam=2'
 const WELCOME_CHANNEL_URL = 'https://whatsapp.com/channel/0029Vb6NveDBPzjPa4vIRt3n'
 const WELCOME_PLATFORM_URL = 'https://host.teddytech.store'
